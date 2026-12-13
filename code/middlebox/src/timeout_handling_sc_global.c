@@ -200,6 +200,15 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
             continue;
         }
 
+        // [n3iwf D023] type 3 = a component whose required per-round fence failed (its guest was not confirmed frozen;
+        // the slot checker thawed it). The round is recorded as an invalid attempt and is never counted as a frozen
+        // (successful) round; it still completes so that the bed is not blocked. Counted in FENCE_INVALID_TOTAL.
+        if (ack.type == 3) {
+            static uint64_t fence_invalid_total = 0; struct timespec ft; clock_gettime(CLOCK_MONOTONIC, &ft);
+            printf("ATTEMPT_INVALID fence_failed component %u slot %u next_slot %u mono_ns=%lu FENCE_INVALID_TOTAL=%lu\n", ack.id, ack.slot,
+                   gslot, (unsigned long) ft.tv_sec * 1000000000ul + ft.tv_nsec, ++fence_invalid_total);
+            ack.type = TYPE_COMPONENT;
+        }
         // check the type is valid
         if (ack.type != TYPE_PROXY && ack.type != TYPE_COMPONENT) {
             printf("Error, unknown component type %u\n", ack.type);
