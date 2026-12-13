@@ -327,6 +327,7 @@ int main(int argc, char *argv[]){
     int opt = 1;
     int addrlen = sizeof(address);
     char buffer[1024] = {0};
+    setvbuf(stdout, NULL, _IOLBF, 0);  /* n3iwf bed: log is piped to tee; release counts are read from it */
     bind_ip = argc > 3 ? argv[3] : NULL;
     int from_slave_fd = bind_for_switch(PORT);
     int switch_fd = connect_to_switch_udp();
