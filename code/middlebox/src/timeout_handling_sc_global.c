@@ -84,6 +84,9 @@ struct sockaddr_in create_address(char * ip_address, uint16_t port) {
 }
 
 uint8_t gslot;
+// [n3iwf D045 patch 9] the release value most recently sent (gslot is already incremented while acks are collected) and
+// the one before it; nrel counts releases. Used to resend a lost release to a component and to drop a stale ack.
+uint8_t last_rel_slot, prev_rel_slot; uint32_t nrel;
 int timeout_round;
 uint8_t proxy_acks[MAX_PROXY];
 uint8_t component_acks[MAX_PROXY];
@@ -107,6 +110,22 @@ void timeout_mitigation() {
     // dropped every unacked proxy. Now: timeouts 1-3 ignored, 4-6 resend the slot, 7+ mark the proxy as not connected.
     if (timeout_round < 3) {
         ; // ignore
+    }
+    // [n3iwf D045 patch 9] a release datagram lost on the way to one slot checker deadlocked every round (10:18Z: dn got
+    // release 100 but not 101, waited for it while the coordinator waited for dn's ack). From the 4th timeout on, every
+    // timeout resends THIS round's release (last_rel_slot, not gslot = the next slot) to each component that has not
+    // acked. The slot checker treats a repeat of the release it already acted on as "my ack was lost" and only re-acks.
+    if (timeout_round >= 3 && nrel > 0 && !getenv("CHRONOS_GSC_NO_COMPONENT_RESEND")) {
+        for (int i = 0; i < MAX_COMPONENT; i++)
+            if (components[i] == STATE_ACTIVE && ! component_acks[i]) {
+                struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+                int res = send(component_socks[i], &last_rel_slot, sizeof(last_rel_slot), 0);
+                printf("RESEND_COMPONENT %d slot %u timeout %d res %d mono_ns=%lu\n", i, last_rel_slot, timeout_round + 1, res,
+                       (unsigned long) t.tv_sec * 1000000000ul + t.tv_nsec);
+            }
+    }
+    if (timeout_round < 3) {
+        ;
     } else if (timeout_round < 6) {
         // [chronos-sn-v2 n3iwf D003] no resend: a resent slot is a second release to the proxy, which runs an extra
         // round (repeating a P7 slot that the gNB skips) and sends an extra ack that completes a later round early
@@ -200,6 +219,18 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
             continue;
         }
 
+        // [n3iwf D045 patch 9] a component ack that carries the previous round's release is a late duplicate (e.g. the
+        // re-ack of a resent release that crossed the original ack): it must not complete this round
+        if ((ack.type == TYPE_COMPONENT || ack.type == 3) && nrel > 1 && ack.slot == prev_rel_slot) {
+            printf("STALE_ACK component %u slot %u (round of release %u) ignored\n", ack.id, ack.slot, last_rel_slot);
+            continue;
+        }
+        // [n3iwf D045 patch 9] a repeated type-3 ack (re-ack of a resent release) is a duplicate: ignored before it is
+        // logged/counted as another invalid attempt
+        if (ack.type == 3 && ack.id < MAX_COMPONENT && component_acks[ack.id] == 1) {
+            printf("Error, duplicate ack received for component %u (ignored)\n", ack.id);
+            continue;
+        }
         // [n3iwf D023] type 3 = a component whose required per-round fence failed (its guest was not confirmed frozen;
         // the slot checker thawed it). The round is recorded as an invalid attempt and is never counted as a frozen
         // (successful) round; it still completes so that the bed is not blocked. Counted in FENCE_INVALID_TOTAL.
@@ -479,6 +510,7 @@ int main(int argc, char ** argv) {
         }
 
         sent_mono[nsent & 3] = ts_ns(CLOCK_MONOTONIC); sent_slot[nsent & 3] = gslot;
+        prev_rel_slot = last_rel_slot; last_rel_slot = gslot; nrel++;   // [n3iwf D045 patch 9]
         // [n3iwf D017] CHRONOS_EVENT_LOG=<path>: while <path>.on exists (checked every 1000 releases), one line per release:
         // "<slot> <release_mono_ns> c<id>:<ack_ns> ... p<id>:<ack_ns> ..." = the acks that completed the previous round
         if (ev_path && (ev_n++ % 1000) == 0) {
