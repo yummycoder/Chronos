@@ -41,6 +41,11 @@ static int dilation = 1; // Slow guest time by this factor (1 = real time), writ
 module_param(dilation, int, 0644);
 MODULE_PARM_DESC(dilation, "Time dilation factor: guest time runs 1/dilation of real time");
 static int slotstart = 0;
+/* [chronos-sn-v2 n3iwf D038] 'S' accepted only once per round (between two 'F'); spurious ones counted */
+static int s_open = 0;
+static unsigned long spurious_s = 0;
+module_param(spurious_s, ulong, 0444);
+MODULE_PARM_DESC(spurious_s, "count of spurious second 'S' reads within one round (handled as running ticks)");
 /* [chronos-sn-v2 n3iwf D003] held-state ('F') increment = inc / held_div (upstream: 1000). Integer division: with
  * inc = 119774 (2.3955 GHz / 20000), held_div 1000 -> 119 cycles/tick (rate 0.0994 %), 10000 -> 11 cycles/tick
  * (rate 0.00918 %, rounding loss 8.2 %). The effective value is logged at load and shown in /proc/global_tsc_trace. */
@@ -190,7 +195,18 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
                // printk(KERN_INFO "Buffer: %s\n", buffer);
    switch (buffer[0]) {
       case 'S':
+       if (s_open) {
+          /* [chronos-sn-v2 n3iwf D038] a second 'S' before this round's 'F': the round already started (rings showed
+           * two consecutive 'S' ticks and 11 running ticks on dn/sn-gnb). Count it as the round's next running tick
+           * ('P' branch), so every round advances exactly SLOT_TICKS ticks; kase 's' in the trace ring marks it. */
+          write_shared_memory("P", 1);
+          spurious_s++;
+          if (slotstart == SLOT_TICKS - 1) { write_shared_memory("F", 1); s_open = 0; atomic64_add(held, &global_tsc); trace_put('S', 'g', before, held); }
+          else { atomic64_add(inc, &global_tsc); trace_put('S', 's', before, inc); slotstart++; }
+          break;
+       }
        write_shared_memory("P", 1);
+                s_open = 1;
                 slotstart = 0;
                 slot_round++;
                 atomic64_add(inc, &global_tsc);
@@ -200,6 +216,7 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
       case 'P':
          if (slotstart == SLOT_TICKS - 1) { // the S tick already advanced the clock once
             write_shared_memory("F", 1);
+            s_open = 0;
             atomic64_add(held, &global_tsc);
             trace_put('P', 'f', before, held);
             } else {
@@ -214,6 +231,7 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
            trace_put('F', 'F', before, held);
            break;
       default:
+          s_open = 0;
           atomic64_add(inc, &global_tsc);
           trace_put(buffer[0], 'D', before, inc);
            break;
