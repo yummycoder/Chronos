@@ -305,20 +305,22 @@ volatile sig_atomic_t keep_running = 1;
  * until cgroup.events says frozen) BEFORE the ack is sent, and thawed after the release arrives, BEFORE the state goes
  * back to S. So an ack means: no guest execution, hence no delivery or ACK inside the guest, until the next release.
  * Always thawed on exit. FENCE lines every 1000 rounds: mean/max freeze and thaw latency. */
-static int fence_fd = -1, fence_evfd = -1; static char fence_ev[600];
+static int fence_fd = -1, fence_evfd = -1, fence_required = 0; static char fence_ev[600]; static uint64_t fence_guard_ns = 1000000000ull;
 static uint64_t f_n = 0, f_sum[2] = {0, 0}, f_max[2] = {0, 0}, f_slow = 0;
 static uint64_t ev_fz0 = 0, ev_fz1 = 0, ev_ack = 0, ev_rel = 0;   /* this round: freeze start/done, ack sent, release received */
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
-static void fence(int on) {
-    if (fence_fd < 0) return;
-    uint64_t t0 = mono_ns();
-    if (pwrite(fence_fd, on ? "1" : "0", 1, 0) != 1) { perror("fence write"); printf("FENCE_FAIL write on=%d mono_ns=%lu\n", on, mono_ns()); if (on) ev_fz1 = 0; return; }
+/* returns 1 when the requested state (frozen / thawed) is confirmed by cgroup.events, 0 otherwise (write/read failure or
+ * guard timeout). D023: a failed freeze must not be acknowledged as a frozen round (see the main loop). */
+static int fence(int on) {
+    if (fence_fd < 0) return !fence_required || !on;   /* required but unavailable: every freeze fails */
+    uint64_t t0 = mono_ns(); int ok = 0;
+    if (pwrite(fence_fd, on ? "1" : "0", 1, 0) != 1) { perror("fence write"); printf("FENCE_FAIL write on=%d mono_ns=%lu\n", on, mono_ns()); if (on) ev_fz1 = 0; return 0; }
     for (;;) {
         char b[256]; int n = fence_evfd >= 0 ? (int) pread(fence_evfd, b, sizeof(b) - 1, 0) : -1;
         if (n <= 0) { printf("FENCE_FAIL events read on=%d mono_ns=%lu\n", on, mono_ns()); break; }
         b[n] = 0;
-        char * q = strstr(b, "frozen "); if (q && (q[7] == '1') == (on != 0)) break;
-        if (mono_ns() - t0 > 1000000000ull) {   /* 1 s guard (was 50 ms: 6 unfenced acks in f4): a slow freeze delays the ack
+        char * q = strstr(b, "frozen "); if (q && (q[7] == '1') == (on != 0)) { ok = 1; break; }
+        if (mono_ns() - t0 > fence_guard_ns) {   /* 1 s guard (was 50 ms: 6 unfenced acks in f4): a slow freeze delays the ack
                                                    instead of breaking the fence; each event logged (the ack is then NOT fenced) */
             f_slow++; printf("FENCE_GUARD on=%d start_ns=%lu mono_ns=%lu\n", on, t0, mono_ns()); break; }
     }
@@ -334,6 +336,7 @@ static void fence(int on) {
                f_sum[0] / 1000000, f_max[0] / 1000, f_sum[1] / 1000000, f_max[1] / 1000, f_slow, mono_ns());
         f_n = 0; f_sum[0] = f_sum[1] = f_max[0] = f_max[1] = 0; f_slow = 0;
     }
+    return ok;
 }
 
 
@@ -380,8 +383,9 @@ int main(int argc, char *argv[]){
     char buffer[1024] = {0};
     setvbuf(stdout, NULL, _IOLBF, 0);  /* n3iwf bed: log is piped to tee; release counts are read from it */
     bind_ip = argc > 3 ? argv[3] : NULL;
-    { const char * fc = getenv("CHRONOS_FENCE_CGROUP");
-      if (fc && *fc) { char fz[600]; snprintf(fz, sizeof(fz), "%s/cgroup.freeze", fc); snprintf(fence_ev, sizeof(fence_ev), "%s/cgroup.events", fc);
+    { const char * fc = getenv("CHRONOS_FENCE_CGROUP"); const char * fg = getenv("CHRONOS_FENCE_GUARD_MS");
+      if (fg && *fg) fence_guard_ns = strtoull(fg, NULL, 10) * 1000000ull;
+      if (fc && *fc) { fence_required = 1;   /* D023: a requested fence is required: when it cannot be confirmed, the round is reported invalid */ char fz[600]; snprintf(fz, sizeof(fz), "%s/cgroup.freeze", fc); snprintf(fence_ev, sizeof(fence_ev), "%s/cgroup.events", fc);
         fence_fd = open(fz, O_WRONLY); fence_evfd = open(fence_ev, O_RDONLY);
         if (fence_evfd < 0 && fence_fd >= 0) { close(fence_fd); fence_fd = -1; }
         printf("Fence cgroup: %s %s\n", fc, fence_fd < 0 ? "FAILED" : "ok"); fence(0); } }
@@ -423,8 +427,17 @@ int main(int argc, char *argv[]){
         if(mbuffer[0]=='F'){
 //           printf("Slot finished \n");
   //         printf("Sending info to switch\n");
-            fence(1);   /* D020: guest stopped before the ack */
-            send_to_switch(switch_fd, c_id, servaddr); ev_ack = mono_ns();
+            int frozen_ok = fence(1);   /* D020: guest stopped before the ack */
+            if (!frozen_ok && fence_required) {
+                /* D023: not confirmed frozen -> bounded cleanup (thaw, max one guard interval) and an invalid-round ack
+                 * (type 3) instead of the successful one; the coordinator records ATTEMPT_INVALID fence_failed */
+                int th = fence(0);
+                printf("FENCE_FAIL_ACK slot=%u thawed=%d mono_ns=%lu\n", (unsigned) slot, th, mono_ns());
+                slot_checker_ack_t fa; fa.type = 3; fa.id = (uint32_t) c_id; fa.slot = (uint8_t) slot;
+                sendto(switch_fd, &fa, sizeof(fa), MSG_CONFIRM, (const struct sockaddr *) &servaddr, sizeof(servaddr));
+            } else
+                send_to_switch(switch_fd, c_id, servaddr);
+            ev_ack = mono_ns();
     //        printf("Waiting for switch to complete\n");
             int res = fence_fd >= 0 ? wait_release(from_switch_fd) : accept_from_switch(from_switch_fd);
             if (res == -2) break;                       /* stopping: no release, no slot; thawed below */
