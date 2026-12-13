@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <arpa/inet.h>  // Include this header for fixed-width integer types
 #include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -299,6 +300,32 @@ void receive_data(int sockfd) {
 // Global flag to control the loop
 volatile sig_atomic_t keep_running = 1;
 
+/* [n3iwf D020] per-round fence: CHRONOS_FENCE_CGROUP=<cgroup v2 dir of the guest's vCPU threads> (e.g. the libvirt
+ * subtree of the qemu scope). When the guest's slot is complete (state F) the guest is frozen (cgroup.freeze=1, waited
+ * until cgroup.events says frozen) BEFORE the ack is sent, and thawed after the release arrives, BEFORE the state goes
+ * back to S. So an ack means: no guest execution, hence no delivery or ACK inside the guest, until the next release.
+ * Always thawed on exit. FENCE lines every 1000 rounds: mean/max freeze and thaw latency. */
+static int fence_fd = -1; static char fence_ev[600];
+static uint64_t f_n = 0, f_sum[2] = {0, 0}, f_max[2] = {0, 0}, f_slow = 0;
+static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
+static void fence(int on) {
+    if (fence_fd < 0) return;
+    uint64_t t0 = mono_ns();
+    if (pwrite(fence_fd, on ? "1" : "0", 1, 0) != 1) { perror("fence write"); return; }
+    for (;;) {
+        char b[256]; int fd = open(fence_ev, O_RDONLY); if (fd < 0) break;
+        int n = read(fd, b, sizeof(b) - 1); close(fd); b[n > 0 ? n : 0] = 0;
+        char * q = strstr(b, "frozen "); if (q && (q[7] == '1') == (on != 0)) break;
+        if (mono_ns() - t0 > 50000000ull) { f_slow++; break; }   /* 50 ms guard: logged, never blocks the bed */
+    }
+    uint64_t d = mono_ns() - t0; f_sum[on ? 0 : 1] += d; if (d > f_max[on ? 0 : 1]) f_max[on ? 0 : 1] = d;
+    if (!on && ++f_n == 1000) {
+        printf("FENCE rounds=1000 freeze_mean_us=%lu freeze_max_us=%lu thaw_mean_us=%lu thaw_max_us=%lu slow=%lu mono_ns=%lu\n",
+               f_sum[0] / 1000000, f_max[0] / 1000, f_sum[1] / 1000000, f_max[1] / 1000, f_slow, mono_ns());
+        f_n = 0; f_sum[0] = f_sum[1] = f_max[0] = f_max[1] = 0; f_slow = 0;
+    }
+}
+
 
 
 // Signal handler for SIGINT (Ctrl+C)
@@ -329,6 +356,9 @@ int main(int argc, char *argv[]){
     char buffer[1024] = {0};
     setvbuf(stdout, NULL, _IOLBF, 0);  /* n3iwf bed: log is piped to tee; release counts are read from it */
     bind_ip = argc > 3 ? argv[3] : NULL;
+    { const char * fc = getenv("CHRONOS_FENCE_CGROUP");
+      if (fc && *fc) { char fz[600]; snprintf(fz, sizeof(fz), "%s/cgroup.freeze", fc); snprintf(fence_ev, sizeof(fence_ev), "%s/cgroup.events", fc);
+        fence_fd = open(fz, O_WRONLY); printf("Fence cgroup: %s %s\n", fc, fence_fd < 0 ? "FAILED" : "ok"); fence(0); } }
     int from_slave_fd = bind_for_switch(PORT);
     int switch_fd = connect_to_switch_udp();
 
@@ -365,11 +395,13 @@ int main(int argc, char *argv[]){
         if(mbuffer[0]=='F'){
 //           printf("Slot finished \n");
   //         printf("Sending info to switch\n");
+            fence(1);   /* D020: guest stopped before the ack */
             send_to_switch(switch_fd, c_id, servaddr);
     //        printf("Waiting for switch to complete\n");
             int res = accept_from_switch(from_switch_fd);
         //    printf("Switch completed\n");
           //  printf("Unfreeze the time\n");
+            fence(0);   /* D020: guest runs again before its next slot starts */
             WriteToSharedMem(host,"S");
             if (Sync(host) != 0) {
             fprintf(stderr, "Failed to sync memory\n");
@@ -390,6 +422,7 @@ int main(int argc, char *argv[]){
             usleep(1);
         }
         }
+    fence(0);
     printf("Exiting\n");
     close(new_socket);
     close(server_fd);
