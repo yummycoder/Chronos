@@ -41,6 +41,33 @@ static int dilation = 1; // Slow guest time by this factor (1 = real time), writ
 module_param(dilation, int, 0644);
 MODULE_PARM_DESC(dilation, "Time dilation factor: guest time runs 1/dilation of real time");
 static int slotstart = 0;
+/* [chronos-sn-v2 n3iwf D003] held-state ('F') increment = inc / held_div (upstream: 1000). Integer division: with
+ * inc = 119774 (2.3955 GHz / 20000), held_div 1000 -> 119 cycles/tick (rate 0.0994 %), 10000 -> 11 cycles/tick
+ * (rate 0.00918 %, rounding loss 8.2 %). The effective value is logged at load and shown in /proc/global_tsc_trace. */
+static int held_div = 1000;
+module_param(held_div, int, 0444);
+MODULE_PARM_DESC(held_div, "held-state increment divisor (upstream 1000)");
+/* [chronos-sn-v2 n3iwf D003] per-tick trace ring: every global_tsc update with time, value before, amount added,
+ * state byte read, case taken, round (count of 'S' starts) and CPU; tsc_before != previous after flags an external
+ * writer. Read raw records from /proc/global_tsc_trace (header + ring). trace=1 at load enables it. */
+static int trace = 0;
+module_param(trace, int, 0444);
+MODULE_PARM_DESC(trace, "record every global_tsc update in a ring (1<<19 records)");
+struct tsc_rec { u64 t_ns; u64 tsc_before; u32 added; u32 round; char state; char kase; u8 cpu; u8 pad[5]; };
+#define TRACE_N (1u << 19)
+static struct tsc_rec *trace_ring;
+static atomic64_t trace_head = ATOMIC64_INIT(0);
+static u32 slot_round = 0;
+static void trace_put(char st, char kase, u64 before, u32 added)
+{
+    u64 i;
+    struct tsc_rec *r;
+    if (!trace_ring) return;
+    i = atomic64_inc_return(&trace_head) - 1;
+    r = &trace_ring[i & (TRACE_N - 1)];
+    r->t_ns = ktime_get_ns(); r->tsc_before = before; r->added = added; r->round = slot_round;
+    r->state = st; r->kase = kase; r->cpu = (u8) smp_processor_id();
+}
 char buffer[100];
 loff_t pos = 0;
 // Export the global_tsc variable
@@ -154,6 +181,8 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
     }
 
     int inc = increment_value / (dilation > 0 ? dilation : 1);
+    int held = inc / (held_div > 0 ? held_div : 1000);
+    u64 before = atomic64_read(&global_tsc);
 
             //smp_rmb(); 
    read_shared_memory();
@@ -163,24 +192,30 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
       case 'S':
        write_shared_memory("P", 1);
                 slotstart = 0;
+                slot_round++;
                 atomic64_add(inc, &global_tsc);
+                trace_put('S', 'S', before, inc);
                 break;
 
       case 'P':
          if (slotstart == SLOT_TICKS - 1) { // the S tick already advanced the clock once
             write_shared_memory("F", 1);
-            atomic64_add(inc / 1000, &global_tsc);
+            atomic64_add(held, &global_tsc);
+            trace_put('P', 'f', before, held);
             } else {
             atomic64_add(inc, &global_tsc);
+            trace_put('P', 'P', before, inc);
             slotstart++;
               }
          break;
 
       case 'F':
-           atomic64_add(inc / 1000, &global_tsc);
+           atomic64_add(held, &global_tsc);
+           trace_put('F', 'F', before, held);
            break;
       default:
           atomic64_add(inc, &global_tsc);
+          trace_put(buffer[0], 'D', before, inc);
            break;
       }
 
@@ -193,6 +228,35 @@ static int global_tsc_show(struct seq_file *m, void *v)
     seq_printf(m, "%lld\n", atomic64_read(&global_tsc));
     return 0;
 }
+
+/* /proc/global_tsc_trace: 32-byte header {u64 head, u32 n, u32 rec_size, u32 held_div, u32 inc, u32 held, u32 pad}
+ * followed by the TRACE_N records of the ring (raw, little endian) */
+static ssize_t trace_read(struct file *f, char __user *buf, size_t count, loff_t *ppos)
+{
+    u32 hdr[8];
+    u64 head = atomic64_read(&trace_head);
+    size_t total = sizeof(hdr) + (trace_ring ? (size_t) TRACE_N * sizeof(struct tsc_rec) : 0);
+    loff_t pos = *ppos;
+    size_t done = 0, n;
+    int inc = increment_value / (dilation > 0 ? dilation : 1);
+    memcpy(hdr, &head, 8); hdr[2] = TRACE_N; hdr[3] = sizeof(struct tsc_rec); hdr[4] = held_div; hdr[5] = inc;
+    hdr[6] = inc / (held_div > 0 ? held_div : 1000); hdr[7] = 0;
+    if (pos >= total) return 0;
+    if (pos < sizeof(hdr)) {
+        n = min(count, sizeof(hdr) - (size_t) pos);
+        if (copy_to_user(buf, (char *) hdr + pos, n)) return -EFAULT;
+        done += n; pos += n;
+    }
+    if (done < count && pos < total) {
+        n = min(count - done, total - (size_t) pos);
+        if (copy_to_user(buf + done, (char *) trace_ring + (pos - sizeof(hdr)), n)) return -EFAULT;
+        done += n; pos += n;
+    }
+    *ppos = pos;
+    return done;
+}
+static const struct proc_ops trace_fops = { .proc_read = trace_read, .proc_lseek = default_llseek };  /* no NULL lseek: Python seeks */
+static struct proc_dir_entry *trace_entry;
 
 static int proc_open(struct inode *inode, struct file *file)
 {
@@ -237,6 +301,13 @@ static int __init timer_module_init(void)
 
     ktime_t ktime = ns_to_ktime(TIMER_INTERVAL_NS);
 
+    if (trace) {
+        trace_ring = vzalloc((size_t) TRACE_N * sizeof(struct tsc_rec));
+        if (!trace_ring) pr_err("custom_tsc: no memory for the trace ring\n");
+    }
+    trace_entry = proc_create("global_tsc_trace", 0400, NULL, &trace_fops);
+    pr_info("custom_tsc: held_div %d -> held increment %d of %d cycles/tick, trace %s\n", held_div,
+            increment_value / (held_div > 0 ? held_div : 1000), increment_value, trace_ring ? "on" : "off");
     proc_entry = proc_create("global_tsc", 0, NULL, &proc_fops);
     if (!proc_entry) {
         pr_err("Error creating /proc/global_tsc entry\n");
@@ -262,6 +333,8 @@ static void __exit timer_module_exit(void)
     for (i = 0; i < num_cores; i++) {
         hrtimer_cancel(&timers[i]);
     }
+    if (trace_entry) proc_remove(trace_entry);
+    if (trace_ring) vfree(trace_ring);
     pr_info("Timer module unloaded. Final global_tsc value: %lld\n",
             atomic64_read(&global_tsc));
       // Close shared memory
