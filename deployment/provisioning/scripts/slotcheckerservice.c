@@ -318,7 +318,8 @@ static void fence(int on) {
         if (n <= 0) { printf("FENCE_FAIL events read on=%d mono_ns=%lu\n", on, mono_ns()); break; }
         b[n] = 0;
         char * q = strstr(b, "frozen "); if (q && (q[7] == '1') == (on != 0)) break;
-        if (mono_ns() - t0 > 50000000ull) {   /* 50 ms guard: never blocks the bed; each event logged (the ack is then NOT fenced) */
+        if (mono_ns() - t0 > 1000000000ull) {   /* 1 s guard (was 50 ms: 6 unfenced acks in f4): a slow freeze delays the ack
+                                                   instead of breaking the fence; each event logged (the ack is then NOT fenced) */
             f_slow++; printf("FENCE_GUARD on=%d start_ns=%lu mono_ns=%lu\n", on, t0, mono_ns()); break; }
     }
     uint64_t d = mono_ns() - t0; f_sum[on ? 0 : 1] += d; if (d > f_max[on ? 0 : 1]) f_max[on ? 0 : 1] = d;
