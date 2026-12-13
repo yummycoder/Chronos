@@ -368,6 +368,9 @@ int main(int argc, char ** argv) {
         if (connect(s, (struct sockaddr *) &a, sizeof(a)) != 0) { close(s); s = -1; }
         probe_socks[n_probe] = s; snprintf(probe_names[n_probe], sizeof(probe_names[0]), "%s:%d", ip, port); n_probe++;
         printf("Hold probe: %s:%d %s\n", ip, port, s < 0 ? "FAILED" : "ok"); } } }
+    const char * pace_env = getenv("CHRONOS_MIN_ROUND_US"); const char * pace_file = getenv("CHRONOS_MIN_ROUND_FILE");
+    uint64_t min_round_ns = (pace_env ? strtoull(pace_env, NULL, 10) : 0) * 1000ull, pace_n = 0, pace_over = 0, pace_over_max = 0, pace_t0 = 0;
+    printf("Min round: %lu us%s%s\n", min_round_ns / 1000, pace_file ? ", budget file " : "", pace_file ? pace_file : "");
     const char * hold_env = getenv("CHRONOS_HOLD_MS");
     uint64_t hold_ns = (hold_env ? strtoull(hold_env, NULL, 10) : 1000) * 1000000ull;
     uint64_t sent_mono[4] = {0}; uint32_t sent_slot[4] = {0}; uint32_t nsent = 0; int post_hold = 0;
@@ -411,6 +414,30 @@ int main(int argc, char ** argv) {
             hold_probe("post");  // sent after HOLD_END, before the next release (the slot is still held)
             post_hold = 5;
             hold_req = 0; // a SIGUSR1 during the hold does not queue a second hold
+        }
+
+        // [n3iwf D016] wall-time budget per virtual slot: CHRONOS_MIN_ROUND_US = minimum wall time between consecutive
+        // releases (0/unset = upstream, release as soon as all acks are in). CHRONOS_MIN_ROUND_FILE = a file holding the
+        // budget in us, re-read every 1000 releases (budget changes without restarting the coordinator, logged). A round
+        // whose acks arrive after the budget is released at once and counted as an overrun; PACE lines every 1000 releases.
+        if (min_round_ns || pace_file) {
+            if (pace_file && pace_n == 0) {
+                FILE * pf = fopen(pace_file, "r"); unsigned long v;
+                if (pf) { if (fscanf(pf, "%lu", &v) == 1 && v * 1000ull != min_round_ns) {
+                    min_round_ns = v * 1000ull; printf("PACE_SET budget_us=%lu next_slot=%u mono_ns=%lu\n", v, gslot, ts_ns(CLOCK_MONOTONIC)); }
+                  fclose(pf); }
+            }
+            if (min_round_ns && nsent > 0) {
+                uint64_t due = sent_mono[(nsent - 1) & 3] + min_round_ns, now = ts_ns(CLOCK_MONOTONIC);
+                if (now < due) { struct timespec u = { (time_t) (due / 1000000000ull), (long) (due % 1000000000ull) };
+                    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &u, NULL) != 0) {} }
+                else if (post_hold != 5) { pace_over++; if (now - due > pace_over_max) pace_over_max = now - due; }   // a hold is not an overrun
+            }
+            if (pace_n == 0) pace_t0 = ts_ns(CLOCK_MONOTONIC);
+            if (++pace_n == 1000) { uint64_t t1 = ts_ns(CLOCK_MONOTONIC);
+                printf("PACE releases=1000 budget_us=%lu overruns=%lu max_over_us=%lu wall_us=%lu next_slot=%u mono_ns=%lu\n",
+                    min_round_ns / 1000, pace_over, pace_over_max / 1000, (t1 - pace_t0) / 1000, gslot, t1);
+                pace_n = 0; pace_over = 0; pace_over_max = 0; }
         }
 
         // send the new slot to all components
