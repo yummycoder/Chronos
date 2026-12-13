@@ -14,7 +14,8 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <errno.h>
-#include <stdint.h>  // Include this header for fixed-width integer types
+#include <stdint.h>
+#include <arpa/inet.h>  // Include this header for fixed-width integer types
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -334,7 +335,7 @@ int main(int argc, char *argv[]){
     // Filling server information
     servaddr.sin_family = AF_INET;
     servaddr.sin_port = htons(SERVER_PORT);
-    servaddr.sin_addr.s_addr = inet_addr("10.4.1.1");
+    servaddr.sin_addr.s_addr = inet_addr(argc > 2 ? argv[2] : "10.4.1.1"); /* n3iwf bed: coordinator IP as argv[2] */
     int port = 4322;
     int from_switch_fd = bind_for_switch(port);
     int new_value = 1;
