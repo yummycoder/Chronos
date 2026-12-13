@@ -19,6 +19,13 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <endian.h>
+// [chronos-sn-v2 n3iwf D004] pinned participant set: CHRONOS_REQUIRED_PROXIES="0[,1..]" lists proxies that are never
+// dropped. A required proxy that stays silent invalidates the attempt (ATTEMPT_INVALID) and the round keeps waiting;
+// no release is sent without it.
+static uint8_t required_proxy[100];
+static uint8_t stall_logged[100];
+static unsigned long invalid_events = 0;
 
 #define GLOBAL_SC_RX_PORT 6000
 
@@ -117,6 +124,15 @@ void timeout_mitigation() {
     } else {
         for (int i = 0; i < MAX_PROXY; i++)
             if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i]) {
+                if (required_proxy[i]) {
+                    if (! stall_logged[i]) {
+                        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+                        printf("ATTEMPT_INVALID required proxy %d silent for %d timeouts at slot %u mono_ns=%lu (not dropped; round still waits)\n",
+                               i, timeout_round + 1, gslot, (unsigned long) t.tv_sec * 1000000000ul + t.tv_nsec);
+                        stall_logged[i] = 1; invalid_events++;
+                    }
+                    continue;
+                }
                 printf("Proxy %d silent for %d timeouts, marking it as not connected\n", i, timeout_round + 1);
                 proxies[i] = 0;
             }
@@ -200,7 +216,8 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
 
         // check for a new proxy connecting
         if (ack.type == TYPE_PROXY && proxies[ack.id] == 0) {
-            printf("New proxy connected: ID %u, IP %s:%u\n", ack.id, inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
+            printf("New proxy connected: ID %u, IP %s:%u%s\n", ack.id, inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port),
+                   required_proxy[ack.id] ? " (required)" : "");
             proxy_socks[ack.id] = udp_socket_open(create_address(global_sc_ip, 0));
             udp_socket_connect(proxy_socks[ack.id], create_address(inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port)));
             proxies[ack.id] = 1;
@@ -224,6 +241,12 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
             continue;
         }
 
+        if (ack.type == TYPE_PROXY && stall_logged[ack.id]) {
+            struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+            printf("STALL_END required proxy %u acked slot %u after %d timeouts mono_ns=%lu (attempt stays invalid)\n",
+                   ack.id, gslot, timeout_round, (unsigned long) t.tv_sec * 1000000000ul + t.tv_nsec);
+            stall_logged[ack.id] = 0;
+        }
         // store the ack
         if (ack.type == TYPE_PROXY) {
             proxy_acks[ack.id] = 1;
@@ -270,6 +293,27 @@ void handle_signal(int signum) {
 // and the send times of the 3 slots before and the 5 slots after the hold.
 static volatile sig_atomic_t hold_req = 0;
 static void handle_hold(int signum) { (void) signum; hold_req = 1; }
+static uint64_t ts_ns(clockid_t c);
+// [chronos-sn-v2 n3iwf D004] tagged guest clock probe inside the hold: CHRONOS_HOLD_PROBE=<guest ip>:<port> (clockprobe.py
+// serve). "pre" is sent and acknowledged before HOLD_START, "post" is sent after HOLD_END and before the next release,
+// so both guest readings are taken while the slot is held.
+static int probe_sock = -1; static uint64_t probe_seq = 1000000;
+static void hold_probe(const char * tag) {
+    if (probe_sock < 0) return;
+    uint64_t seq = ++probe_seq, be = htobe64(seq); uint8_t buf[64];
+    uint64_t tx = ts_ns(CLOCK_MONOTONIC);
+    if (send(probe_sock, &be, 8, 0) != 8) { printf("HOLD_PROBE tag=%s seq=%lu send_failed\n", tag, seq); return; }
+    while (1) {
+        int n = recv(probe_sock, buf, sizeof(buf), 0);
+        uint64_t rx = ts_ns(CLOCK_MONOTONIC);
+        if (n < 24) { printf("HOLD_PROBE tag=%s seq=%lu timeout tx_ns=%lu\n", tag, seq, tx); return; }
+        uint64_t rseq, gm, gr; memcpy(&rseq, buf, 8); memcpy(&gm, buf + 8, 8); memcpy(&gr, buf + 16, 8);
+        if (be64toh(rseq) != seq) continue;   // late reply to an older probe
+        printf("HOLD_PROBE tag=%s seq=%lu tx_ns=%lu rx_ns=%lu guest_mono_ns=%lu guest_real_ns=%lu\n", tag, seq, tx, rx,
+               (unsigned long) be64toh(gm), (unsigned long) be64toh(gr));
+        return;
+    }
+}
 static uint64_t ts_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
 
 int main(int argc, char ** argv) {
@@ -296,6 +340,18 @@ int main(int argc, char ** argv) {
     signal(SIGTERM, handle_signal);
     signal(SIGQUIT, handle_signal);
     signal(SIGUSR1, handle_hold);
+    { const char * rp = getenv("CHRONOS_REQUIRED_PROXIES");
+      if (rp) { char tmp[256]; strncpy(tmp, rp, sizeof(tmp) - 1); tmp[255] = 0;
+        for (char * t = strtok(tmp, ","); t; t = strtok(NULL, ",")) { int id = atoi(t); if (id >= 0 && id < 100) required_proxy[id] = 1; }
+        printf("Required proxies: %s\n", rp); } }
+    { const char * hp = getenv("CHRONOS_HOLD_PROBE");
+      if (hp) { char ip[64]; int port = 9123; const char * c = strchr(hp, ':');
+        size_t l = c ? (size_t) (c - hp) : strlen(hp); if (l > 63) l = 63; memcpy(ip, hp, l); ip[l] = 0; if (c) port = atoi(c + 1);
+        probe_sock = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = inet_addr(ip);
+        struct timeval tv = {0, 200000}; setsockopt(probe_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (connect(probe_sock, (struct sockaddr *) &a, sizeof(a)) != 0) { close(probe_sock); probe_sock = -1; }
+        printf("Hold probe: %s:%d %s\n", ip, port, probe_sock < 0 ? "FAILED" : "ok"); } }
     const char * hold_env = getenv("CHRONOS_HOLD_MS");
     uint64_t hold_ns = (hold_env ? strtoull(hold_env, NULL, 10) : 1000) * 1000000ull;
     uint64_t sent_mono[4] = {0}; uint32_t sent_slot[4] = {0}; uint32_t nsent = 0; int post_hold = 0;
@@ -327,6 +383,7 @@ int main(int argc, char ** argv) {
             usleep(100000);
 
         if (hold_req) {
+            hold_probe("pre");   // acknowledged before HOLD_START (the round's acks are all in: the guest is held)
             uint64_t m0 = ts_ns(CLOCK_MONOTONIC), r0 = ts_ns(CLOCK_REALTIME);
             for (int k = 3; k >= 1; k--)
                 if (nsent >= (uint32_t) k) printf("HOLD_PRE slot=%u sent_mono_ns=%lu\n", sent_slot[(nsent - k) & 3], sent_mono[(nsent - k) & 3]);
@@ -335,6 +392,7 @@ int main(int argc, char ** argv) {
             while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) != 0) {}
             uint64_t m1 = ts_ns(CLOCK_MONOTONIC), r1 = ts_ns(CLOCK_REALTIME);
             printf("HOLD_END next_slot=%u mono_ns=%lu real_ns=%lu held_mono_ns=%lu held_real_ns=%lu\n", gslot, m1, r1, m1 - m0, r1 - r0);
+            hold_probe("post");  // sent after HOLD_END, before the next release (the slot is still held)
             post_hold = 5;
             hold_req = 0; // a SIGUSR1 during the hold does not queue a second hold
         }
