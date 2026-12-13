@@ -305,20 +305,29 @@ volatile sig_atomic_t keep_running = 1;
  * until cgroup.events says frozen) BEFORE the ack is sent, and thawed after the release arrives, BEFORE the state goes
  * back to S. So an ack means: no guest execution, hence no delivery or ACK inside the guest, until the next release.
  * Always thawed on exit. FENCE lines every 1000 rounds: mean/max freeze and thaw latency. */
-static int fence_fd = -1; static char fence_ev[600];
+static int fence_fd = -1, fence_evfd = -1; static char fence_ev[600];
 static uint64_t f_n = 0, f_sum[2] = {0, 0}, f_max[2] = {0, 0}, f_slow = 0;
+static uint64_t ev_fz0 = 0, ev_fz1 = 0, ev_ack = 0, ev_rel = 0;   /* this round: freeze start/done, ack sent, release received */
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
 static void fence(int on) {
     if (fence_fd < 0) return;
     uint64_t t0 = mono_ns();
-    if (pwrite(fence_fd, on ? "1" : "0", 1, 0) != 1) { perror("fence write"); return; }
+    if (pwrite(fence_fd, on ? "1" : "0", 1, 0) != 1) { perror("fence write"); printf("FENCE_FAIL write on=%d mono_ns=%lu\n", on, mono_ns()); if (on) ev_fz1 = 0; return; }
     for (;;) {
-        char b[256]; int fd = open(fence_ev, O_RDONLY); if (fd < 0) break;
-        int n = read(fd, b, sizeof(b) - 1); close(fd); b[n > 0 ? n : 0] = 0;
+        char b[256]; int n = fence_evfd >= 0 ? (int) pread(fence_evfd, b, sizeof(b) - 1, 0) : -1;
+        if (n <= 0) { printf("FENCE_FAIL events read on=%d mono_ns=%lu\n", on, mono_ns()); break; }
+        b[n] = 0;
         char * q = strstr(b, "frozen "); if (q && (q[7] == '1') == (on != 0)) break;
-        if (mono_ns() - t0 > 50000000ull) { f_slow++; break; }   /* 50 ms guard: logged, never blocks the bed */
+        if (mono_ns() - t0 > 50000000ull) {   /* 50 ms guard: never blocks the bed; each event logged (the ack is then NOT fenced) */
+            f_slow++; printf("FENCE_GUARD on=%d start_ns=%lu mono_ns=%lu\n", on, t0, mono_ns()); break; }
     }
     uint64_t d = mono_ns() - t0; f_sum[on ? 0 : 1] += d; if (d > f_max[on ? 0 : 1]) f_max[on ? 0 : 1] = d;
+    if (on) { ev_fz0 = t0; ev_fz1 = t0 + d; }
+    else {
+        if (ev_fz1 && ev_rel > ev_fz1 && ev_rel - ev_fz1 > 100000000ull)   /* a frozen period > 100 ms (a coordinator hold): its events */
+            printf("FENCE_LONG freeze_start_ns=%lu frozen_ns=%lu ack_sent_ns=%lu release_rx_ns=%lu thaw_done_ns=%lu\n", ev_fz0, ev_fz1, ev_ack, ev_rel, t0 + d);
+        ev_fz1 = 0;
+    }
     if (!on && ++f_n == 1000) {
         printf("FENCE rounds=1000 freeze_mean_us=%lu freeze_max_us=%lu thaw_mean_us=%lu thaw_max_us=%lu slow=%lu mono_ns=%lu\n",
                f_sum[0] / 1000000, f_max[0] / 1000, f_sum[1] / 1000000, f_max[1] / 1000, f_slow, mono_ns());
@@ -327,6 +336,20 @@ static void fence(int on) {
 }
 
 
+
+/* [n3iwf D020 review] wait for the release after the ack. Returns the slot byte, 0 (coordinator exit), or -2 when the
+ * process is being stopped (no release: the caller thaws and exits without starting a slot). While frozen, a release
+ * missing for 10 s thaws the guest (logged FENCE_TIMEOUT; it stays in held time 'F' until the release, as unfenced). */
+static int wait_release(int fd) {
+    struct timeval tv = {10, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    for (;;) {
+        uint8_t v; ssize_t r = recvfrom(fd, &v, 1, 0, NULL, NULL);
+        if (r == 1) { tv.tv_sec = 0; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); if (v) printf("Received %d from switch \n", v); return v; }
+        if (!keep_running) return -2;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && fence_fd >= 0) {
+            printf("FENCE_TIMEOUT no release for 10 s: guest thawed (held time) mono_ns=%lu\n", mono_ns()); fence(0); }
+    }
+}
 
 // Signal handler for SIGINT (Ctrl+C)
 void handle_sigint(int sig) {
@@ -358,7 +381,9 @@ int main(int argc, char *argv[]){
     bind_ip = argc > 3 ? argv[3] : NULL;
     { const char * fc = getenv("CHRONOS_FENCE_CGROUP");
       if (fc && *fc) { char fz[600]; snprintf(fz, sizeof(fz), "%s/cgroup.freeze", fc); snprintf(fence_ev, sizeof(fence_ev), "%s/cgroup.events", fc);
-        fence_fd = open(fz, O_WRONLY); printf("Fence cgroup: %s %s\n", fc, fence_fd < 0 ? "FAILED" : "ok"); fence(0); } }
+        fence_fd = open(fz, O_WRONLY); fence_evfd = open(fence_ev, O_RDONLY);
+        if (fence_evfd < 0 && fence_fd >= 0) { close(fence_fd); fence_fd = -1; }
+        printf("Fence cgroup: %s %s\n", fc, fence_fd < 0 ? "FAILED" : "ok"); fence(0); } }
     int from_slave_fd = bind_for_switch(PORT);
     int switch_fd = connect_to_switch_udp();
 
@@ -382,6 +407,8 @@ int main(int argc, char *argv[]){
 
     // Set up the SIGINT signal handler
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);   /* D020 review: every stop path thaws */
+    signal(SIGPIPE, SIG_IGN);
     accept_from_switch(from_switch_fd);
     printf("Switch connected \n");
     sleep(1);
@@ -396,11 +423,14 @@ int main(int argc, char *argv[]){
 //           printf("Slot finished \n");
   //         printf("Sending info to switch\n");
             fence(1);   /* D020: guest stopped before the ack */
-            send_to_switch(switch_fd, c_id, servaddr);
+            send_to_switch(switch_fd, c_id, servaddr); ev_ack = mono_ns();
     //        printf("Waiting for switch to complete\n");
-            int res = accept_from_switch(from_switch_fd);
+            int res = fence_fd >= 0 ? wait_release(from_switch_fd) : accept_from_switch(from_switch_fd);
+            if (res == -2) break;                       /* stopping: no release, no slot; thawed below */
+            if (fence_fd >= 0) { slot = res; if (res == 0) { printf("exit received from switch \n"); res = -1; } }
         //    printf("Switch completed\n");
           //  printf("Unfreeze the time\n");
+            ev_rel = mono_ns();
             fence(0);   /* D020: guest runs again before its next slot starts */
             WriteToSharedMem(host,"S");
             if (Sync(host) != 0) {
