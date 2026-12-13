@@ -184,6 +184,7 @@ int send_to_switch(int client_fd, int num_to_send, struct sockaddr_in servaddr){
 }
 
 
+static const char *bind_ip = NULL; /* n3iwf bed: argv[3] = own component IP; the Chronos proxy runs on the same host on 10.3.1.1:4322 */
 int bind_for_switch(int port){
     int sock;
     assert((sock = socket(AF_INET, SOCK_DGRAM, 0)) >= 0);
@@ -193,7 +194,7 @@ int bind_for_switch(int port){
 
     // Filling server information
     servaddr.sin_family = AF_INET; // IPv4
-    servaddr.sin_addr.s_addr = INADDR_ANY;
+    servaddr.sin_addr.s_addr = bind_ip ? inet_addr(bind_ip) : INADDR_ANY;
     servaddr.sin_port = htons(port);
 
     // Bind the socket with the server address
@@ -326,6 +327,7 @@ int main(int argc, char *argv[]){
     int opt = 1;
     int addrlen = sizeof(address);
     char buffer[1024] = {0};
+    bind_ip = argc > 3 ? argv[3] : NULL;
     int from_slave_fd = bind_for_switch(PORT);
     int switch_fd = connect_to_switch_udp();
 
