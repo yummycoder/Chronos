@@ -297,8 +297,21 @@ static uint64_t ts_ns(clockid_t c);
 // [chronos-sn-v2 n3iwf D004] tagged guest clock probe inside the hold: CHRONOS_HOLD_PROBE=<guest ip>:<port> (clockprobe.py
 // serve). "pre" is sent and acknowledged before HOLD_START, "post" is sent after HOLD_END and before the next release,
 // so both guest readings are taken while the slot is held.
+// [n3iwf D012] comma-separated targets, probed in order at the same two points; the first target's line is unchanged,
+// further targets log tag=<tag>@<ip:port>
+#define MAX_PROBE 4
+static int probe_socks[MAX_PROBE]; static char probe_names[MAX_PROBE][72]; static int n_probe = 0;
 static int probe_sock = -1; static uint64_t probe_seq = 1000000;
+static void hold_probe_one(const char * tag);
 static void hold_probe(const char * tag) {
+    char t[96];
+    for (int i = 0; i < n_probe; i++) {
+        probe_sock = probe_socks[i];
+        if (i == 0) hold_probe_one(tag);
+        else { snprintf(t, sizeof(t), "%s@%s", tag, probe_names[i]); hold_probe_one(t); }
+    }
+}
+static void hold_probe_one(const char * tag) {
     if (probe_sock < 0) return;
     uint64_t seq = ++probe_seq, be = htobe64(seq); uint8_t buf[64];
     uint64_t tx = ts_ns(CLOCK_MONOTONIC);
@@ -345,13 +358,16 @@ int main(int argc, char ** argv) {
         for (char * t = strtok(tmp, ","); t; t = strtok(NULL, ",")) { int id = atoi(t); if (id >= 0 && id < 100) required_proxy[id] = 1; }
         printf("Required proxies: %s\n", rp); } }
     { const char * hp = getenv("CHRONOS_HOLD_PROBE");
-      if (hp) { char ip[64]; int port = 9123; const char * c = strchr(hp, ':');
-        size_t l = c ? (size_t) (c - hp) : strlen(hp); if (l > 63) l = 63; memcpy(ip, hp, l); ip[l] = 0; if (c) port = atoi(c + 1);
-        probe_sock = socket(AF_INET, SOCK_DGRAM, 0);
+      if (hp) { char list[512]; strncpy(list, hp, sizeof(list) - 1); list[sizeof(list) - 1] = 0;
+        for (char * e = strtok(list, ","); e && n_probe < MAX_PROBE; e = strtok(NULL, ",")) {
+        char ip[64]; int port = 9123; const char * c = strchr(e, ':');
+        size_t l = c ? (size_t) (c - e) : strlen(e); if (l > 63) l = 63; memcpy(ip, e, l); ip[l] = 0; if (c) port = atoi(c + 1);
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
         struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = inet_addr(ip);
-        struct timeval tv = {0, 200000}; setsockopt(probe_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        if (connect(probe_sock, (struct sockaddr *) &a, sizeof(a)) != 0) { close(probe_sock); probe_sock = -1; }
-        printf("Hold probe: %s:%d %s\n", ip, port, probe_sock < 0 ? "FAILED" : "ok"); } }
+        struct timeval tv = {0, 200000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (connect(s, (struct sockaddr *) &a, sizeof(a)) != 0) { close(s); s = -1; }
+        probe_socks[n_probe] = s; snprintf(probe_names[n_probe], sizeof(probe_names[0]), "%s:%d", ip, port); n_probe++;
+        printf("Hold probe: %s:%d %s\n", ip, port, s < 0 ? "FAILED" : "ok"); } } }
     const char * hold_env = getenv("CHRONOS_HOLD_MS");
     uint64_t hold_ns = (hold_env ? strtoull(hold_env, NULL, 10) : 1000) * 1000000ull;
     uint64_t sent_mono[4] = {0}; uint32_t sent_slot[4] = {0}; uint32_t nsent = 0; int post_hold = 0;
