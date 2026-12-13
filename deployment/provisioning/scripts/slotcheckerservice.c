@@ -174,6 +174,11 @@ void ReadFromSharedMem(Host *host, char *buffer, size_t buffer_size) {
 }
 
 
+/* [n3iwf D045] the last ack sent (successful or type 3) and where it went: re-sent when the coordinator repeats the
+ * release this slot checker already acted on (the coordinator resends a round's release after timeouts; a repeat means
+ * our ack was lost, so the round must not run twice) */
+static slot_checker_ack_t last_ack; static int last_ack_fd = -1; static struct sockaddr_in last_ack_to;
+static void remember_ack(int fd, const slot_checker_ack_t *a, const struct sockaddr_in *to) { last_ack = *a; last_ack_fd = fd; last_ack_to = *to; }
 int send_to_switch(int client_fd, int num_to_send, struct sockaddr_in servaddr){
 
     slot_checker_ack_t ack;
@@ -181,7 +186,22 @@ int send_to_switch(int client_fd, int num_to_send, struct sockaddr_in servaddr){
     ack.id = (uint32_t) num_to_send;
     ack.slot = (uint8_t) slot;
     sendto(client_fd, &ack, sizeof(ack), MSG_CONFIRM, (const struct sockaddr *) &servaddr, sizeof(servaddr));
-
+    remember_ack(client_fd, &ack, &servaddr);
+    return 0;
+}
+/* [n3iwf D045] v repeats the release we last acted on (= the slot our pending ack carries): re-ack, keep waiting */
+/* Release values cycle 2..255 (254 values); 0 = exit and 1 = start are never repeats. A value 1..8 steps BEHIND the
+ * last acked release (a resend overtaken by the next release) is dropped without an ack: it must not run a slot. */
+static int repeat_release(uint8_t v) {
+    if (last_ack_fd < 0 || v < 2 || last_ack.slot < 2) return 0;
+    int behind = ((int) last_ack.slot - (int) v + 254) % 254;
+    if (behind == 0) {
+        sendto(last_ack_fd, &last_ack, sizeof(last_ack), MSG_CONFIRM, (const struct sockaddr *) &last_ack_to, sizeof(last_ack_to));
+        printf("REPEAT_RELEASE %u: ack re-sent (type %u)\n", (unsigned) v, (unsigned) last_ack.type);
+        return 1;
+    }
+    if (behind <= 8) { printf("OLD_RELEASE %u behind last acked %u: dropped\n", (unsigned) v, (unsigned) last_ack.slot); return 1; }
+    return 0;
 }
 
 
@@ -211,10 +231,12 @@ long long int accept_from_switch(int client_fd){
     int n;
     uint8_t num;
     uint8_t received_num;
+    do {
     if (recvfrom(client_fd,&received_num, sizeof(received_num), MSG_WAITALL, NULL, NULL) == -1) {
     perror("recvfrom failed");
     return 1;
     }
+    } while (repeat_release(received_num));   /* D045: repeated release = lost ack, not a new slot */
 
     slot = received_num;
     if(received_num == 0){
@@ -348,6 +370,7 @@ static int wait_release(int fd) {
     struct timeval tv = {10, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     for (;;) {
         uint8_t v; ssize_t r = recvfrom(fd, &v, 1, 0, NULL, NULL);
+        if (r == 1 && repeat_release(v)) continue;   /* D045: repeated release = lost ack, not a new slot */
         if (r == 1) { tv.tv_sec = 0; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); if (v) printf("Received %d from switch \n", v); return v; }
         if (!keep_running) return -2;
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && fence_fd >= 0) {
@@ -435,6 +458,7 @@ int main(int argc, char *argv[]){
                 printf("FENCE_FAIL_ACK slot=%u thawed=%d mono_ns=%lu\n", (unsigned) slot, th, mono_ns());
                 slot_checker_ack_t fa; fa.type = 3; fa.id = (uint32_t) c_id; fa.slot = (uint8_t) slot;
                 sendto(switch_fd, &fa, sizeof(fa), MSG_CONFIRM, (const struct sockaddr *) &servaddr, sizeof(servaddr));
+                remember_ack(switch_fd, &fa, &servaddr);
             } else
                 send_to_switch(switch_fd, c_id, servaddr);
             ev_ack = mono_ns();
