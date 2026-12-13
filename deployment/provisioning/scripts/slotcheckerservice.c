@@ -446,6 +446,13 @@ int main(int argc, char *argv[]){
           //  printf("Unfreeze the time\n");
             ev_rel = mono_ns();
             fence(0);   /* D020: guest runs again before its next slot starts */
+            { /* D038 diagnosis: a slot start must follow the timer's 'F'; log any S write over another state or
+               * within 400 us of the previous one (dn showed rounds with two consecutive 'S' ticks = 11 running ticks) */
+              static unsigned long last_s = 0; char cur = ((volatile char *) host->sharedMem)[0]; unsigned long now = mono_ns();
+              if (cur != 'F' || (last_s && now - last_s < 400000))
+                  printf("S_ANOMALY state=%c dt_since_last_S_us=%lu slot=%u res=%d mono_ns=%lu\n", cur ? cur : '0',
+                         last_s ? (now - last_s) / 1000 : 0, (unsigned) slot, res, now);
+              last_s = now; }
             WriteToSharedMem(host,"S");
             if (Sync(host) != 0) {
             fprintf(stderr, "Failed to sync memory\n");
