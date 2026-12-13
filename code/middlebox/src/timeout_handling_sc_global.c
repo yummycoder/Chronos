@@ -142,6 +142,8 @@ void timeout_mitigation() {
     timeout_round++;
 }
 
+// [n3iwf D017] per-release event log: arrival time (CLOCK_MONOTONIC) of every member's ack of the round
+static uint64_t ev_ack_ns[2][100];
 int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
     bzero(&proxy_acks, sizeof(proxy_acks));
     bzero(&component_acks, sizeof(component_acks));
@@ -248,6 +250,7 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
             stall_logged[ack.id] = 0;
         }
         // store the ack
+        { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ev_ack_ns[ack.type - 1][ack.id] = (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
         if (ack.type == TYPE_PROXY) {
             proxy_acks[ack.id] = 1;
         }
@@ -368,6 +371,7 @@ int main(int argc, char ** argv) {
         if (connect(s, (struct sockaddr *) &a, sizeof(a)) != 0) { close(s); s = -1; }
         probe_socks[n_probe] = s; snprintf(probe_names[n_probe], sizeof(probe_names[0]), "%s:%d", ip, port); n_probe++;
         printf("Hold probe: %s:%d %s\n", ip, port, s < 0 ? "FAILED" : "ok"); } } }
+    const char * ev_path = getenv("CHRONOS_EVENT_LOG"); FILE * ev_fp = NULL; uint64_t ev_n = 0;
     const char * pace_env = getenv("CHRONOS_MIN_ROUND_US"); const char * pace_file = getenv("CHRONOS_MIN_ROUND_FILE");
     uint64_t min_round_ns = (pace_env ? strtoull(pace_env, NULL, 10) : 0) * 1000ull, pace_n = 0, pace_over = 0, pace_over_max = 0, pace_t0 = 0;
     printf("Min round: %lu us%s%s\n", min_round_ns / 1000, pace_file ? ", budget file " : "", pace_file ? pace_file : "");
@@ -461,6 +465,19 @@ int main(int argc, char ** argv) {
         }
 
         sent_mono[nsent & 3] = ts_ns(CLOCK_MONOTONIC); sent_slot[nsent & 3] = gslot;
+        // [n3iwf D017] CHRONOS_EVENT_LOG=<path>: while <path>.on exists (checked every 1000 releases), one line per release:
+        // "<slot> <release_mono_ns> c<id>:<ack_ns> ... p<id>:<ack_ns> ..." = the acks that completed the previous round
+        if (ev_path && (ev_n++ % 1000) == 0) {
+            char on[300]; snprintf(on, sizeof(on), "%s.on", ev_path); int want = access(on, F_OK) == 0;
+            if (want && !ev_fp) { ev_fp = fopen(ev_path, "a"); if (ev_fp) { setvbuf(ev_fp, NULL, _IOFBF, 1 << 20); printf("EVLOG on %s next_slot=%u\n", ev_path, gslot); } }
+            else if (!want && ev_fp) { fclose(ev_fp); ev_fp = NULL; printf("EVLOG off next_slot=%u\n", gslot); }
+        }
+        if (ev_fp) {
+            fprintf(ev_fp, "%u %lu", gslot, sent_mono[nsent & 3]);
+            for (int i = 0; i < MAX_COMPONENT; i++) if (components[i]) fprintf(ev_fp, " c%d:%lu", i, ev_ack_ns[1][i]);
+            for (int i = 0; i < MAX_PROXY; i++) if (proxies[i]) fprintf(ev_fp, " p%d:%lu", i, ev_ack_ns[0][i]);
+            fputc('\n', ev_fp);
+        }
         if (post_hold > 0) { printf("HOLD_POST slot=%u sent_mono_ns=%lu\n", gslot, sent_mono[nsent & 3]); post_hold--; }
         nsent++;
 
