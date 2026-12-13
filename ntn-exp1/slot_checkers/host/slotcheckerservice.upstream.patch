@@ -1,0 +1,81 @@
+--- a/deployment/provisioning/scripts/slotcheckerservice.c
++++ b/ntn-exp1/slot_checkers/host/slotcheckerservice.c
+@@ -1,3 +1,4 @@
++#include <arpa/inet.h>
+ #include<stdio.h>
+ #include<stdlib.h>
+ #include <netdb.h>
+@@ -16,6 +17,13 @@
+ #include <errno.h>
+ #include <stdint.h>  // Include this header for fixed-width integer types
+ #include <signal.h>
++#include <time.h>
++/* [D034] per-round log (CHRONOS_COMP_LOG=<file>): for every coordinator round, the host's freeze acknowledgment (state F seen,
++ * ack sent) and release (grant received, before the clock is restarted), each with host CLOCK_REALTIME/MONOTONIC and the
++ * custom_tsc global_tsc value (/proc/global_tsc = the guest's RDTSC). gslot = the coordinator's 8-bit round number in the grant. */
++static FILE *rlog; static int gtsc_fd = -1; static unsigned long long rcount;
++static long long hns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (long long) t.tv_sec * 1000000000LL + t.tv_nsec; }
++static long long gtsc(void) { char b[32]; ssize_t n = gtsc_fd >= 0 ? pread(gtsc_fd, b, sizeof b - 1, 0) : -1; if (n <= 0) return -1; b[n] = 0; return atoll(b); }
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <fcntl.h>
+@@ -334,7 +342,11 @@
+     // Filling server information
+     servaddr.sin_family = AF_INET;
+     servaddr.sin_port = htons(SERVER_PORT);
+-    servaddr.sin_addr.s_addr = inet_addr("10.4.1.1");
++    /* [D031] the global slot checker address comes from CHRONOS_GSC_IP (the SN coordinator over the management network);
++       upstream hardcoded 10.4.1.1 */
++    const char *gsc_ip = getenv("CHRONOS_GSC_IP");
++    servaddr.sin_addr.s_addr = inet_addr(gsc_ip && *gsc_ip ? gsc_ip : "10.4.1.1");
++    printf("component %d -> global slot checker %s:%d\n", c_id, gsc_ip && *gsc_ip ? gsc_ip : "10.4.1.1", SERVER_PORT);
+     int port = 4322;
+     int from_switch_fd = bind_for_switch(port);
+     int new_value = 1;
+@@ -348,6 +360,11 @@
+ 
+     // Set up the SIGINT signal handler
+     sigaction(SIGINT, &sa, NULL);
++    sigaction(SIGTERM, &sa, NULL);   /* [review] flush the round log on a plain kill too */
++    { const char *lp = getenv("CHRONOS_COMP_LOG");
++      if (lp && *lp && (rlog = fopen(lp, "w"))) { setvbuf(rlog, NULL, _IOFBF, 1 << 20);
++        fprintf(rlog, "round,gslot,ack_real_ns,ack_mono_ns,ack_gtsc,grant_real_ns,grant_mono_ns,grant_gtsc\n");
++        gtsc_fd = open("/proc/global_tsc", O_RDONLY); printf("D034 round log %s gtsc_fd %d\n", lp, gtsc_fd); } }
+     accept_from_switch(from_switch_fd);
+     printf("Switch connected \n");
+     sleep(1);
+@@ -359,17 +376,26 @@
+         ReadFromSharedMem(host, mbuffer, sizeof(mbuffer));
+       //  printf("Read from shared memory: %c\n", mbuffer[0]);
+         if(mbuffer[0]=='F'){
++            long long a_real = hns(CLOCK_REALTIME), a_mono = hns(CLOCK_MONOTONIC);   /* vDSO reads only before the ack */
+ //           printf("Slot finished \n");
+   //         printf("Sending info to switch\n");
+             send_to_switch(switch_fd, c_id, servaddr);
++            long long a_tsc = rlog ? gtsc() : -1;   /* [review] frozen (+1 cycle/tick): read after the ack, off the critical path */
+     //        printf("Waiting for switch to complete\n");
+             int res = accept_from_switch(from_switch_fd);
++            long long r_real = hns(CLOCK_REALTIME), r_mono = hns(CLOCK_MONOTONIC);
++            long long r_tsc = rlog ? gtsc() : -1;   /* slot-start value: must be read before 'S' */
+         //    printf("Switch completed\n");
+           //  printf("Unfreeze the time\n");
+             WriteToSharedMem(host,"S");
+             if (Sync(host) != 0) {
+             fprintf(stderr, "Failed to sync memory\n");
+             }
++            /* [review] log after the clock is restarted; only real grants (gslot 2..255; 0 = exit, 1 = receive error/EINTR) */
++            if (rlog && res > 1) {
++                fprintf(rlog, "%llu,%d,%lld,%lld,%lld,%lld,%lld,%lld\n", ++rcount, res, a_real, a_mono, a_tsc, r_real, r_mono, r_tsc);
++                if ((rcount & 255) == 0) fflush(rlog);
++            }
+             if(res == -1){
+             WriteToSharedMem(host,"I");
+ 
+@@ -386,6 +412,7 @@
+             usleep(1);
+         }
+         }
++    if (rlog) fclose(rlog);
+     printf("Exiting\n");
+     close(new_socket);
+     close(server_fd);

@@ -1,0 +1,60 @@
+--- a/code/slot_monitor/custom_tsc.c
++++ b/ntn-exp1/custom_tsc_fd2/custom_tsc.c
+@@ -141,6 +141,16 @@
+ }
+ 
+ 
++/* D003: virtual-TSC advance per tick in state F (and on the P->F tick) = inc / freeze_div; freeze_div = 0 stops it.
++ * Default 1000 = upstream Chronos behaviour. */
++static int freeze_div = 1000;
++static char mstate;            /* [D034 fd2] the timer's own view of the slot state */
++static unsigned long dup_s;    /* [D034 fd2] 'S' seen while a slot was already running (see timer_callback) */
++module_param(dup_s, ulong, 0444);
++MODULE_PARM_DESC(dup_s, "count of 'S' reads inside a running slot (ignored as slot starts)");
++module_param(freeze_div, int, 0444);
++MODULE_PARM_DESC(freeze_div, "frozen-state TSC increment divisor (0 = no advance while frozen)");
++
+ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
+ {
+     int cpu = smp_processor_id();
+@@ -161,15 +171,26 @@
+                // printk(KERN_INFO "Buffer: %s\n", buffer);
+    switch (buffer[0]) {
+       case 'S':
++       /* [D034 fd2] a slot starts only on 'S' after 'F' (or the first 'S'). An 'S' seen again inside a running slot (observed
++        * with tickspy: 'S' re-read after this timer had written 'P', 1..18 times per 120k slots) used to restart the slot and
++        * give it 11 increments (+50 us guest time); it is now counted (dup_s) and handled as a 'P' tick. */
++       if (mstate == 'P') {
++            dup_s++;
++            write_shared_memory("P", 1);
++            goto ptick;
++       }
+        write_shared_memory("P", 1);
++                mstate = 'P';
+                 slotstart = 0;
+                 atomic64_add(inc, &global_tsc);
+                 break;
+ 
+       case 'P':
++ptick:
+          if (slotstart == SLOT_TICKS - 1) { // the S tick already advanced the clock once
+             write_shared_memory("F", 1);
+-            atomic64_add(inc / 1000, &global_tsc);
++            mstate = 'F';
++            if (freeze_div > 0) atomic64_add(inc / freeze_div, &global_tsc);
+             } else {
+             atomic64_add(inc, &global_tsc);
+             slotstart++;
+@@ -177,9 +198,11 @@
+          break;
+ 
+       case 'F':
+-           atomic64_add(inc / 1000, &global_tsc);
++           mstate = 'F';
++           if (freeze_div > 0) atomic64_add(inc / freeze_div, &global_tsc);
+            break;
+       default:
++          mstate = 0;   /* [D034 fd2] idle/free-running ('I' between runs): the next 'S' starts a slot */
+           atomic64_add(inc, &global_tsc);
+            break;
+       }

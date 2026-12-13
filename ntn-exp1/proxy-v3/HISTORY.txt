@@ -1,0 +1,29 @@
+ba0bded 2026-12-07T03:54:08+00:00 proxy-v3 base: Chronos middlebox src as deployed (ls5)
+ad65f30 2026-12-07T03:54:38+00:00 compat header + oai flags + first error inventory
+9633f96 2026-12-07T04:10:00+00:00 C++ side compiles against v3 nFAPI headers via narrow nr_pnf_api.h; NR-only (LTE under PROXY_WITH_LTE)
+eddb3f5 2026-12-07T04:24:48+00:00 PNF layer (Chronos) compiled on v3 headers; PROXY_MU slot math; Makefile linking v3 codec libs (link not yet clean)
+1e99861 2026-12-07T04:55:27+00:00 proxy-v3 links: NR P5/P7 header+segmentation ported to v3 NR codec (18/10-byte headers, NR MSS, NR checksum); UE echo and UL sfn/slot at NFAPI_NR_P7_HEADER_LENGTH; MAX_GNB=8 MAX_UES=16; LTE stubs
+3f98421 2026-12-07T04:55:37+00:00 sc_receiver: UE loop bound MAX_UES
+63b0a81 2026-12-07T05:26:07+00:00 v3 nfapi_nr_p5/p7_message_unpack return bool: fix 19 call sites (w50 int convention made every DL/UL request 'fail')
+7a820b5 2026-12-07T05:54:21+00:00 NR PNF P5 VE TLV unpacker (0xF002) - previous commit did not compile
+57ea209 2026-12-07T08:56:36+00:00 proxy: read UE UL sfn/slot after the 18-byte NR P7 header (get_sfnslot)
+04ef71c 2026-12-07T10:04:05+00:00 proxy: deliver UE UL indications only after their slot; wrap-aware slot delta
+e567e8b 2026-12-07T10:07:49+00:00 proxy: hold UE UL indications 2 slots (PROXY_UL_HOLD_SLOTS)
+38779df 2026-12-07T10:29:37+00:00 proxy: UL hold back to 1 slot
+e572d63 2026-12-08T00:27:29+00:00 proxy P4: SN DL one-way trace delay at the scheduled virtual reception + held-slot test hook
+e0fb051 2026-12-08T00:30:25+00:00 proxy P4: review fixes (pair split across the hold, ctl rewrite keeps the clock, late-arm back-dating, periodic log flush, EINTR-safe hold, D logged for later parts)
+7e821fe 2026-12-08T00:34:00+00:00 proxy P4: un-swap pusharray32 words before scanning TX_DATA for inner IPv4; optional TX_DATA dump (NTN_P4_DUMP)
+e54388e 2026-12-08T00:43:12+00:00 proxy P4: log the SFN/slot of the epoch round (vclock anchor cross-check)
+20c0a26 2026-12-08T00:57:16+00:00 proxy P4: publish the coordinator anchor (epoch round SFN/slot) to NTN_ANCHOR_FILE (D029)
+f0050ee 2026-12-08T01:13:25+00:00 proxy P4: release TX_DATA one round before its DL_TTI (NTN_P4_TX_LEAD, default 1)
+841775e 2026-12-08T01:19:22+00:00 proxy P4: NTN_P4_ROUND=nearest option (rounding error +-0.25 ms instead of 0..+0.5 ms)
+2112e90 2026-12-08T01:45:04+00:00 proxy: UL dequeue without head-of-line blocking (NTN_UL_SCAN=1)
+9d00c77 2026-12-08T01:46:34+00:00 proxy UL scan: review fixes (one due SFN/slot across all UEs per round, as the aggregation stamps one slot; drop stamps < -64 slots)
+aacc595 2026-12-08T02:26:36+00:00 global slot checker: explicit component IDs ('IP ID' lines) and global_sc_ip set before the component sockets bind (D031)
+a9d9bf7 2026-12-08T02:36:07+00:00 global slot checker: SIGHUP also sends the exit signal to components (D031)
+86dc4b3 2026-12-08T06:19:38+00:00 D035: coordinator barrier (gsc withholds one pre-agreed round from all participants, armed by the SN proxy with a pending flow message) and prebind (k_epoch fixed at the arm, anchor written before t0)
+5cb66c9 2026-12-08T06:33:57+00:00 D035 review fixes: round slot captured by the slot thread before the grant flag is cleared (race-free without lock-step); arm only with d>=2; gsc accepts nb>=nsent; barrier keeps the SIGUSR1 hold length; prebind only < 9 s ahead; gave_up row
+83ab18b 2026-12-10T13:42:10+00:00 E1: NTN_P4_ALIGN_FRAME=1 moves the prebind epoch round to the next frame boundary (template k=0 = slot 0 of an SFN)
+3b111bd 2026-12-10T13:57:53+00:00 E1: proxy-local UE message buffer 64 KiB (an unconstrained 106-PRB UL TB after the template end overflowed the 8192-byte NFAPI_RX_IND_DATA_MAX buffer: assert at nfapi_pnf.c:4651)
+4914111 2026-12-10T19:33:21+00:00 E1: NTN_ROUND_SHM=path writes each round start (sfn_slot, round, armed epoch, CLOCK_MONOTONIC ns) to a shm ring for the gNB on the same host (seqlock per entry, 1024 entries); no other change
+0d9c252 2026-12-10T19:41:02+00:00 E1: ntn_round_shm.h synced with the gNB copy (reader-side round_of: newest entry on wait, empty ring = -1; writer unchanged)
