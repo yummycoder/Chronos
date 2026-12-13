@@ -1,0 +1,74 @@
+--- a/net/sched/sch_netem.c
++++ b/net/sched/sch_netem.c
+@@ -69,7 +69,20 @@
+ 	s16 table[];
+ };
+ 
++/* [chronos D052] diagnostic totals over all netem qdiscs (racy, read-only module parameters) */
++static unsigned long dq_reads_total, dq_cached_total, ing_stamped_total;
++module_param(ing_stamped_total, ulong, 0444);
++module_param(dq_reads_total, ulong, 0444);
++module_param(dq_cached_total, ulong, 0444);
++
+ struct netem_sched_data {
++	/* [chronos D052] dequeue-side clock cache: the last guest-time read in netem_dequeue. A head packet whose
++	 * time_to_send <= dq_now is due (dq_now never exceeds the real clock: it was read earlier), so a batch of due
++	 * packets costs one clock read; the clock is read again only when the head is not due under dq_now. Enqueue still
++	 * reads the clock per packet (each packet's eligibility = its own arrival + delay). Every guest clock read traps
++	 * (~10 us) in a nested Chronos guest. */
++	u64	dq_now;
++	u64	dq_reads, dq_cached, ing_stamped;
+ 	/* internal t(ime)fifo qdisc uses t_root and sch->limit */
+ 	struct rb_root t_root;
+ 
+@@ -549,7 +562,20 @@
+ 		delay = tabledist(q->latency, q->jitter,
+ 				  &q->delay_cor, q->delay_dist);
+ 
+-		now = ktime_get_ns();
++		/* [chronos D053] ingress-stamped packet (tc BPF on the satgw ingress, before the parallel workers):
++		 * skb->mark = 0x80000000 | (ingress CLOCK_MONOTONIC in us, 31 bits). Eligibility = ingress + delay, so the
++		 * eligibility-sorted tfifo merges the workers' output back into ingress order. The ingress time is rebuilt
++		 * around a recent clock value (the dequeue cache, else one read) and the stamp's 31-bit us field (35.8 min). */
++		if (skb->mark & 0x80000000u) {
++			u64 ref = q->dq_now ? q->dq_now : ktime_get_ns();
++			u32 ru = (u32)div_u64(ref, NSEC_PER_USEC) & 0x7fffffffu, su = skb->mark & 0x7fffffffu;
++			u32 back = (ru - su) & 0x7fffffffu;			/* ref - stamp, if the stamp is earlier */
++			s64 rel = back < 0x40000000u ? -(s64)back : (s64)((su - ru) & 0x7fffffffu);
++			now = (u64)((s64)div_u64(ref, NSEC_PER_USEC) + rel) * NSEC_PER_USEC;
++			q->ing_stamped++; ing_stamped_total++;
++		} else {
++			now = ktime_get_ns();
++		}
+ 
+ 		if (q->rate) {
+ 			struct netem_skb_cb *last = NULL;
+@@ -705,10 +731,18 @@
+ 	skb = netem_peek(q);
+ 	if (skb) {
+ 		u64 time_to_send;
+-		u64 now = ktime_get_ns();
++		u64 now;
+ 
+ 		/* if more time remaining? */
+ 		time_to_send = netem_skb_cb(skb)->time_to_send;
++		if (!q->slot.slot_next && time_to_send <= q->dq_now) {
++			now = q->dq_now;		/* due under the earlier read: never early */
++			q->dq_cached++; dq_cached_total++;
++		} else {
++			now = ktime_get_ns();
++			q->dq_now = now;
++			q->dq_reads++; dq_reads_total++;
++		}
+ 		if (q->slot.slot_next && q->slot.slot_next < time_to_send)
+ 			get_slot_next(q, now);
+ 
+@@ -1163,6 +1197,8 @@
+ {
+ 	struct netem_sched_data *q = qdisc_priv(sch);
+ 
++	pr_info("netem %x: chronos dequeue clock reads %llu cached %llu ingress-stamped %llu\n", sch->handle, q->dq_reads, q->dq_cached, q->ing_stamped);
++
+ 	qdisc_watchdog_cancel(&q->watchdog);
+ 	if (q->qdisc)
+ 		qdisc_put(q->qdisc);
