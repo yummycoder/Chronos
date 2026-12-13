@@ -10,6 +10,8 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <assert.h>
+#include <time.h>
+#include <signal.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,32 +96,27 @@ void timeout_mitigation() {
     printf("\n");
 
     // perform the timeout mitigation
-    switch(timeout_round) {
-        case 1:
-        case 2:
-        case 3:
-            ; // The first three timeout rounds, ignore
-            break;
-        case 4:
-        case 5:
-        case 6:
-            ; // Next three timeout round, try sending slot again
-            for (int i = 0; i < MAX_PROXY; i++) {
-                if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i]) {
-                    int res = send(proxy_socks[i], &gslot, sizeof(gslot), 0);
-                    if (res != sizeof(gslot)) {
-                        printf("Failed to resend slot to proxy %d\n", i);
-                        printf("Assuming it has crashed, so marking it as not connected\n");
-                        proxies[i] = 0;
-                    }
+    // [chronos-sn-v2 D002] upstream fell through from case 0 and cases 4-6 into default, so one 300 ms receive timeout
+    // dropped every unacked proxy. Now: timeouts 1-3 ignored, 4-6 resend the slot, 7+ mark the proxy as not connected.
+    if (timeout_round < 3) {
+        ; // ignore
+    } else if (timeout_round < 6) {
+        for (int i = 0; i < MAX_PROXY; i++) {
+            if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i]) {
+                int res = send(proxy_socks[i], &gslot, sizeof(gslot), 0);
+                if (res != sizeof(gslot)) {
+                    printf("Failed to resend slot to proxy %d\n", i);
+                    printf("Assuming it has crashed, so marking it as not connected\n");
+                    proxies[i] = 0;
                 }
             }
-        default:
-            ; // last-ditch approach: mark the proxies as not connected
-            for (int i = 0; i < MAX_PROXY; i++)
-                if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i])
-                    proxies[i] = 0;
-
+        }
+    } else {
+        for (int i = 0; i < MAX_PROXY; i++)
+            if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i]) {
+                printf("Proxy %d silent for %d timeouts, marking it as not connected\n", i, timeout_round + 1);
+                proxies[i] = 0;
+            }
     }
 
     // increment the timeout counter
@@ -153,7 +150,12 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
             }
         }
 
-        if (found_all_proxy_ack && found_all_component_ack) {
+        // [chronos-sn-v2 P1] a round needs at least one active participant; with no host component and no proxy yet the
+        // round was vacuously complete, so the socket was never read and the first proxy ack was never accepted
+        uint8_t any_active = 0;
+        for (int i = 0; i < MAX_PROXY; i++) any_active |= (proxies[i] == STATE_ACTIVE);
+        for (int i = 0; i < MAX_COMPONENT; i++) any_active |= (components[i] == STATE_ACTIVE);
+        if (any_active && found_all_proxy_ack && found_all_component_ack) {
             break;
         }
         
@@ -166,6 +168,8 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
         int n = recvfrom(sock, &ack, sizeof(ack), 0, (struct sockaddr *) &client_addr, &from_len);
 
         // check ack length is correct
+        if (n < 0 && errno == EINTR) // [chronos-sn-v2 D002] SIGUSR1 (hold request) interrupted recvfrom
+            continue;
         if (n != sizeof(ack) && errno == EAGAIN) {
             timeout_mitigation();
             continue;
@@ -256,6 +260,13 @@ void handle_signal(int signum) {
     alarm(5);  // failsafe: kill if cleanup takes too long
 }
 
+// [chronos-sn-v2 D002] coordinator hold: SIGUSR1 arms a hold of CHRONOS_HOLD_MS (default 1000) at the next slot boundary
+// (all acks of the current round received, next slot not yet sent). Logs CLOCK_MONOTONIC/CLOCK_REALTIME at hold start/end
+// and the send times of the 3 slots before and the 5 slots after the hold.
+static volatile sig_atomic_t hold_req = 0;
+static void handle_hold(int signum) { (void) signum; hold_req = 1; }
+static uint64_t ts_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t) t.tv_sec * 1000000000ull + t.tv_nsec; }
+
 int main(int argc, char ** argv) {
     int slowdown = 0;
     int iterations = 0;
@@ -279,6 +290,10 @@ int main(int argc, char ** argv) {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
     signal(SIGQUIT, handle_signal);
+    signal(SIGUSR1, handle_hold);
+    const char * hold_env = getenv("CHRONOS_HOLD_MS");
+    uint64_t hold_ns = (hold_env ? strtoull(hold_env, NULL, 10) : 1000) * 1000000ull;
+    uint64_t sent_mono[4] = {0}; uint32_t sent_slot[4] = {0}; uint32_t nsent = 0; int post_hold = 0;
 
     strcpy(global_sc_ip, argv[1]); // TODO: security risk
     printf("Running global slot checker on %s:%u\n", global_sc_ip, GLOBAL_SC_RX_PORT);
@@ -306,6 +321,19 @@ int main(int argc, char ** argv) {
         if (slowdown)
             usleep(100000);
 
+        if (hold_req) {
+            uint64_t m0 = ts_ns(CLOCK_MONOTONIC), r0 = ts_ns(CLOCK_REALTIME);
+            for (int k = 3; k >= 1; k--)
+                if (nsent >= (uint32_t) k) printf("HOLD_PRE slot=%u sent_mono_ns=%lu\n", sent_slot[(nsent - k) & 3], sent_mono[(nsent - k) & 3]);
+            printf("HOLD_START next_slot=%u mono_ns=%lu real_ns=%lu hold_ns=%lu\n", gslot, m0, r0, hold_ns);
+            struct timespec until = { (time_t) ((m0 + hold_ns) / 1000000000ull), (long) ((m0 + hold_ns) % 1000000000ull) };
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) != 0) {}
+            uint64_t m1 = ts_ns(CLOCK_MONOTONIC), r1 = ts_ns(CLOCK_REALTIME);
+            printf("HOLD_END next_slot=%u mono_ns=%lu real_ns=%lu held_mono_ns=%lu held_real_ns=%lu\n", gslot, m1, r1, m1 - m0, r1 - r0);
+            post_hold = 5;
+            hold_req = 0; // a SIGUSR1 during the hold does not queue a second hold
+        }
+
         // send the new slot to all components
         for (int i = 0; i < MAX_COMPONENT; i++) {
             if (! components[i])
@@ -325,6 +353,10 @@ int main(int argc, char ** argv) {
                 proxies[i] = 0;
             }
         }
+
+        sent_mono[nsent & 3] = ts_ns(CLOCK_MONOTONIC); sent_slot[nsent & 3] = gslot;
+        if (post_hold > 0) { printf("HOLD_POST slot=%u sent_mono_ns=%lu\n", gslot, sent_mono[nsent & 3]); post_hold--; }
+        nsent++;
 
         // increment the slot
         gslot++;
