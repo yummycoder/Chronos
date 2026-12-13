@@ -378,6 +378,9 @@ static int wait_release(int fd) {
     }
 }
 
+/* [D054] cq barrier shared with cq.c */
+struct cqshm { volatile uint64_t req_round, req_tsc, done_round, done_tsc, sent_total, max_backlog; };
+static struct cqshm *cq = NULL; static int cq_tscfd = -1;
 // Signal handler for SIGINT (Ctrl+C)
 void handle_sigint(int sig) {
     keep_running = 0;
@@ -412,6 +415,10 @@ int main(int argc, char *argv[]){
         fence_fd = open(fz, O_WRONLY); fence_evfd = open(fence_ev, O_RDONLY);
         if (fence_evfd < 0 && fence_fd >= 0) { close(fence_fd); fence_fd = -1; }
         printf("Fence cgroup: %s %s\n", fc, fence_fd < 0 ? "FAILED" : "ok"); fence(0); } }
+    { const char *cs = getenv("CHRONOS_CQ_SHM");
+      if (cs && *cs) { int f = open(cs, O_RDWR); cq_tscfd = open("/proc/global_tsc", O_RDONLY);
+        if (f >= 0 && cq_tscfd >= 0) { cq = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); if (cq == MAP_FAILED) cq = NULL; }
+        printf("CQ barrier %s: %s\n", cs, cq ? "on" : "FAILED"); } }
     int from_slave_fd = bind_for_switch(PORT);
     int switch_fd = connect_to_switch_udp();
 
@@ -459,8 +466,19 @@ int main(int argc, char *argv[]){
                 slot_checker_ack_t fa; fa.type = 3; fa.id = (uint32_t) c_id; fa.slot = (uint8_t) slot;
                 sendto(switch_fd, &fa, sizeof(fa), MSG_CONFIRM, (const struct sockaddr *) &servaddr, sizeof(servaddr));
                 remember_ack(switch_fd, &fa, &servaddr);
-            } else
+            } else {
+                /* [D054] CHRONOS_CQ_SHM: the host's coordinator-driven delay queue (cq) must have sent every packet
+                 * due by this round's end (the frozen virtual TSC) before the round is acknowledged */
+                if (cq) {
+                    char tb[32]; ssize_t tn = pread(cq_tscfd, tb, sizeof(tb) - 1, 0); tb[tn > 0 ? tn : 0] = 0;
+                    cq->req_tsc = strtoull(tb, NULL, 10); __sync_synchronize(); cq->req_round++;
+                    uint64_t w0 = mono_ns();
+                    while (cq->done_round != cq->req_round && keep_running) {
+                        if (mono_ns() - w0 > 1000000000ull) { printf("CQ_LATE round=%lu tsc=%lu no drain within 1 s mono_ns=%lu\n", (unsigned long)cq->req_round, (unsigned long)cq->req_tsc, mono_ns()); break; }
+                    }
+                }
                 send_to_switch(switch_fd, c_id, servaddr);
+            }
             ev_ack = mono_ns();
     //        printf("Waiting for switch to complete\n");
             int res = fence_fd >= 0 ? wait_release(from_switch_fd) : accept_from_switch(from_switch_fd);
