@@ -1,7 +1,9 @@
 # [chronos-sn-v2 P3b] Chronos NR proxy on the fork's v3 nFAPI codec (libnfapi_nr_lib + libnfapi_common from $(B))
 # with the Chronos-modified PNF layer (pnf/). PROXY_MU: 1 = 30 kHz (default), 0 = 15 kHz.
-# [n3iwf D008] OAI = an OAI source tree built with build_oai (yummycoder/openairinterface5g exp/chronos-sn-v2/dc-emul1); B = its build dir
-OAI ?= $(HOME)/oai-emul1
+# [n3iwf D008] OAI = an OAI source tree built with build_oai (e.g. yummycoder/openairinterface5g exp/chronos-sn-v2/dc-emul1, private); B = its build dir
+ifeq ($(OAI),)
+$(error set OAI=<OAI source tree built with build_oai>)
+endif
 B ?= $(OAI)/cmake_targets/ran_build/build
 PROXY_MU ?= 1
 OAIFLAGS := $(subst @OAI@,$(OAI),$(shell cat oai-flags.nr-v3.txt))

@@ -17,14 +17,14 @@ Every commit message names its origin: a file and commit in the private testbed 
 | Component | Path | Commit(s) on this branch | In the Exp1 path? | Deployed evidence |
 |---|---|---|---|---|
 | KVM supervisor patch | `code/supervisor/chronos-kernel.patch` | release, unchanged | yes, every Chronos host | applied unmodified to Ubuntu tag `Ubuntu-5.15.0-185.195` (the release names 118.128; the patch applies unchanged to 185.195); loaded kvm srcversion `19B38B…`, kvm_amd `D1E557…` |
-| custom_tsc D003 (held_div, trace) | `code/slot_monitor/custom_tsc.c` | `55e32994` | mn3-gnb only (coordinator host, no guest in Exp1) | source sha256 `80e36dc560d1c32a…`, .ko srcversion `DC7AA3…` |
-| custom_tsc D038 (one 'S' per round) | same | `a67c9d62` | yes: ue, dn, cn, sn-gnb (all guest hosts), held_div=100000 | .ko sha256 `faf4f697…`, srcversion `CA49E1…` |
-| Global coordinator: NTN barrier + 8 N3IWF patches | `code/middlebox/src/timeout_handling_sc_global.c` | `1f55c750` … `12c0fe74` (9 commits, one per patch) | yes, final state (`12c0fe74`) on mn3-gnb | final file sha256 `f643a407d94562b1…` = deployed source; sn-gnb holds an idle older build = state after `45d72643` (`8be4d854…`) |
-| Per-host slot checker | `deployment/provisioning/scripts/slotcheckerservice.c` | `9e065aad` … `fb8637ab` (10 revisions) | yes: `df8c1706` on ue, dn, cn, mn3-gnb (`9faa751d…`); `fb8637ab` on sn-gnb (`7f28ec05…`, adds the delay-queue round barrier) | sources byte-identical to the hosts |
-| NR proxy on the OAI v3 nFAPI codec (proxy-v3) | `code/middlebox/{src,pnf,compat}`, `Makefile.nr-v3` | `107fc0ec` | no: optional OAI virtual cell (Exp1 used no proxies) | from the NTN bed's proxy-v3; see `code/middlebox/pnf/MODIFIED.md` |
-| netem for a virtual-time delay guest | `code/supervisor/netem/` | `ab31597f` | no: optional (the satq0 guest was idle in Exp1) | patches apply to linux-5.15.y `sch_netem.c` |
+| custom_tsc D003 (held_div, trace) | `code/slot_monitor/custom_tsc.c` | `1d60104d` | mn3-gnb only (coordinator host, no guest in Exp1) | source sha256 `80e36dc560d1c32a…` = source on the hosts; the .ko loaded on mn3-gnb (srcversion `DC7AA3…`) was built 2026-12-06 from an earlier, uncommitted D003 source (this file rebuilds to srcversion `CB0701D1…`) |
+| custom_tsc D038 (one 'S' per round) | same | `9b3beca0` | yes: ue, dn, cn, sn-gnb (all guest hosts), held_div=100000 | .ko sha256 `faf4f697…`, srcversion `CA49E1…` |
+| Global coordinator: NTN barrier + 8 N3IWF patches | `code/middlebox/src/timeout_handling_sc_global.c` | `4b0c4833` … `583d7a1a` (9 commits, one per patch) | yes, final state (`583d7a1a`) on mn3-gnb | final file sha256 `f643a407d94562b1…` = deployed source; sn-gnb holds an idle older build = state after `25c7fbf9` (`8be4d854…`) |
+| Per-host slot checker | `deployment/provisioning/scripts/slotcheckerservice.c` | `dc38ead9` … `ecbe6520` (10 revisions) | yes: `b38342a0` on ue, dn, cn, mn3-gnb (`9faa751d…`); `ecbe6520` on sn-gnb (`7f28ec05…`, adds the delay-queue round barrier) | sources byte-identical to the hosts |
+| NR proxy on the OAI v3 nFAPI codec (proxy-v3) | `code/middlebox/{src,pnf,compat}`, `Makefile.nr-v3` | `98462984` | no: optional OAI virtual cell (Exp1 used no proxies) | from the NTN bed's proxy-v3; see `code/middlebox/pnf/MODIFIED.md` |
+| netem for a virtual-time delay guest | `code/supervisor/netem/` | `501c4458` | no: optional (the satq0 guest was idle in Exp1) | patches apply to linux-5.15.y `sch_netem.c` |
 
-The NTN bed's coordinator barrier patch (`1f55c750`) and proxy-v3 were written on the NTN bed and are carried here unchanged.
+The NTN bed's coordinator barrier patch (`4b0c4833`) was written on the NTN bed and is carried here unchanged. proxy-v3 also comes from the NTN bed; it was ported with the deviations listed in `98462984` (fuzz-applied, one NTN-only hunk skipped, hold/HARQ changes not imported).
 
 ## Build and install (as done on the N3IWF bed)
 
@@ -55,7 +55,7 @@ The wrappers that start them on the bed (`host_kvm.sh`, `host_sc.sh`, `guest.sh`
 from-zero procedure are in the private testbed handoff (`docs/handoff/N3IWF.md` on branch `rebuild/n3iwf`).
 
 Optional proxy-v3: `make -C code/middlebox -f Makefile.nr-v3 OAI=<OAI tree built by build_oai>`, with OAI from
-yummycoder/openairinterface5g `exp/chronos-sn-v2/dc-emul1` (`8c83ef2b9b`).
+yummycoder/openairinterface5g `exp/chronos-sn-v2/dc-emul1` (`8c83ef2b9b`, private; any OAI tree built with `build_oai` that provides the v3 nFAPI libraries works the same way).
 
 ## Licences
 
