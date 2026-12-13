@@ -101,6 +101,9 @@ void timeout_mitigation() {
     if (timeout_round < 3) {
         ; // ignore
     } else if (timeout_round < 6) {
+        // [chronos-sn-v2 n3iwf D003] no resend: a resent slot is a second release to the proxy, which runs an extra
+        // round (repeating a P7 slot that the gNB skips) and sends an extra ack that completes a later round early
+        if (getenv("CHRONOS_GSC_RESEND"))
         for (int i = 0; i < MAX_PROXY; i++) {
             if (proxies[i] == STATE_ACTIVE && ! proxy_acks[i]) {
                 int res = send(proxy_socks[i], &gslot, sizeof(gslot), 0);
@@ -210,13 +213,15 @@ int get_all_acks(int sock, uint8_t * proxies, uint8_t * components) {
         }
 
         // check we haven't received this ack before
+        // [chronos-sn-v2 n3iwf D003] a duplicate used to end the round (return 1) and release the next slot without
+        // that round's acks; now it is logged and ignored, and the round still waits for every participant
         if (ack.type == TYPE_PROXY && proxy_acks[ack.id] == 1) {
-            printf("Error, duplicate ack received for proxy %u\n", ack.id);
-            return 1;
+            printf("Error, duplicate ack received for proxy %u (ignored)\n", ack.id);
+            continue;
         }
         if (ack.type == TYPE_COMPONENT && component_acks[ack.id] == 1) {
-            printf("Error, duplicate ack received for component %u\n", ack.id);
-            return 1;
+            printf("Error, duplicate ack received for component %u (ignored)\n", ack.id);
+            continue;
         }
 
         // store the ack
