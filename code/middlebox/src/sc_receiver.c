@@ -187,7 +187,7 @@ void * main_loop(void * raw_args) {
         //current_round[100];
         while (check_times--) {
             int all_finished = 1;
-            for (int i = 0; i < MAX_ENB; i++) {
+            for (int i = 0; i < MAX_UES; i++) {   /* [P3b] UE arrays: bound by MAX_UES (upstream used MAX_ENB, harmless only while MAX_UES >= MAX_ENB) */
                 if(connected_ue_array[i] == 1){
                 if (ue_finished[i] == 0 && current_round_ue[i] == 0) {
                     all_finished = 0;

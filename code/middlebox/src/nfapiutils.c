@@ -150,7 +150,7 @@ uint16_t nfapi_get_sfnslot(const void *msg, size_t length)
         return ~0;
     }
 
-    in = (uint8_t *)msg + sizeof(nfapi_p7_message_header_t);
+    in = (uint8_t *)msg + NFAPI_NR_P7_HEADER_LENGTH;   /* [chronos-sn-v2 P3b] v3 NR P7 header is 18 bytes (w50: sizeof = 16) */
     uint16_t sfn, slot;
     if (!pull16(&in, &sfn, end) ||
         !pull16(&in, &slot, end))

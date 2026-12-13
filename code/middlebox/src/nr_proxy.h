@@ -49,7 +49,9 @@
 #define BASE_RX_NR_UE_PORT 3611
 #define BASE_TX_NR_UE_PORT 3612
 #define MAX_ENB 950
+#ifndef MAX_UES   /* [chronos-sn-v2 P3b] overridable: 950x2000 queues = 7.9 GB bss, too big for small-model v3 libs */
 #define MAX_UES 2000
+#endif
 #define MAX_ENBS 950
 
 class Multi_NR_UE_PNF

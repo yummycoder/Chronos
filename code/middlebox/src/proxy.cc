@@ -23,9 +23,11 @@
 #include <fstream>
 #include <sys/resource.h>
 #include "proxy.h"
+#ifdef PROXY_WITH_LTE
 #include "lte_proxy.h"
+#endif
 #include "nr_proxy.h"
-#include "nfapi_pnf.h"
+#include "nr_pnf_api.h"   // [chronos-sn-v2 P3b] narrow C API (v3 nfapi_pnf_interface.h is not C++-clean)
 extern "C"
 {
     int num_ues = 1;
@@ -236,12 +238,14 @@ int main(int argc, char *argv[])
 
     switch (softmodem_mode)
     {
+#ifdef PROXY_WITH_LTE   // [chronos-sn-v2 P3b] NR-only build
     case SOFTMODEM_LTE:
         {
             Multi_UE_Proxy lte_proxy(ues, enb_ipaddr, proxy_ipaddr, ue_ipaddr);
             lte_proxy.start(softmodem_mode);
         }
         break;
+#endif
     case SOFTMODEM_NR:
         {
             //Multi_UE_NR_Proxy nr_proxy(ues, gnb_ipaddrs, proxy_ipaddr, ue_ip);
@@ -250,6 +254,7 @@ int main(int argc, char *argv[])
             nr_proxy.start(softmodem_mode);
         }
         break;
+#ifdef PROXY_WITH_LTE
     case SOFTMODEM_NSA:
         {
             Multi_UE_Proxy lte_proxy(ues, enb_ipaddr, proxy_ipaddr, ue_ipaddr);
@@ -264,6 +269,7 @@ int main(int argc, char *argv[])
             nr_th.join();
         }
         break;
+#endif
     case SOFTMODEM_NR_N_GNB:
         {
             printf("Starting NR Proxy with %d UEs\n", ues);

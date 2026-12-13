@@ -23,7 +23,7 @@
 #include <cstring>
 #include <string>
 #include "nr_proxy.h"
-#include "nfapi_pnf.h"
+#include "nr_pnf_api.h"   // [chronos-sn-v2 P3b]
 #include "sc_receiver.h"
 
 #define DISCOVERY_MSG_LEN 128
@@ -373,8 +373,8 @@ void Multi_UE_NR_Proxy::receive_message_from_nr_ue(int ue_idx)
         }
         else
         {
-            nfapi_p7_message_header_t header;
-            if (nfapi_p7_message_header_unpack(buffer, buflen, &header, sizeof(header), NULL) < 0)
+            nfapi_nr_p7_message_header_t header;   // [chronos-sn-v2 P3b] v3 NR header (18 bytes)
+            if (!nfapi_nr_p7_message_header_unpack(buffer, buflen, &header, sizeof(header), NULL))
             {
                 NFAPI_TRACE(NFAPI_TRACE_ERROR, "Header unpack failed for standalone pnf");
                 return ;
@@ -430,7 +430,7 @@ void Multi_UE_NR_Proxy::receive_message_from_nr_ue(int ue_idx)
         nfapi_nr_slot_indication_scf_t slot_ind;
     } msg;
 
-    if (nfapi_nr_p7_message_unpack((void *)buffer, encoded_size, &msg, sizeof(msg), NULL) != 0)
+    if (!nfapi_nr_p7_message_unpack((void *)buffer, encoded_size, &msg, sizeof(msg), NULL))   /* [P3b] v3 returns bool */
     {
         NFAPI_TRACE(NFAPI_TRACE_ERROR, "nfapi_nr_p7_message_unpack failed NEM ID: %d", 1);
         return;

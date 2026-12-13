@@ -1222,7 +1222,7 @@ int pnf_phy_ul_dci_req(gNB_L1_rxtx_proc_t *proc, nfapi_pnf_p7_config_t *pnf_p7, 
       handle_nfapi_nr_ul_dci_pdu(gNB, req->SFN, req->Slot, ul_dci_req_pdu); 
     } 
     else {
-      LOG_E(PHY,"[PNF] UL_DCI_REQ sfn_slot:%d PDU[%d] - unknown pdu type:%d\n", NFAPI_SFNSLOT2DEC(req->SFN, req->Slot), i, req->ul_dci_pdu_list[i].PDUType);
+      LOG_E(PHY,"[PNF] UL_DCI_REQ sfn_slot:%d PDU[%d] - unknown pdu type:%d\n", NFAPI_SFNSLOT2DEC(PROXY_MU, req->SFN, req->Slot), i, req->ul_dci_pdu_list[i].PDUType);
     }
   }
 
@@ -1341,7 +1341,7 @@ int pnf_phy_dl_tti_req(gNB_L1_rxtx_proc_t *proc, nfapi_pnf_p7_config_t *pnf_p7, 
         handle_nr_nfapi_pdsch_pdu(gNB, sfn, slot,pdsch_pdu, dlsch_sdu);
       } 
       else {
-        NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s() DLSCH NULL TX PDU SFN/SF:%d PDU_INDEX:%d\n", __FUNCTION__, NFAPI_SFNSLOT2DEC(sfn,slot), rel15_pdu->pduIndex);     
+        NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s() DLSCH NULL TX PDU SFN/SF:%d PDU_INDEX:%d\n", __FUNCTION__, NFAPI_SFNSLOT2DEC(PROXY_MU, sfn,slot), rel15_pdu->pduIndex);     
       }
     }
     else if (dl_tti_pdu_list[i].PDUType == NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE) {
@@ -2282,6 +2282,23 @@ void *pnf_nr_start_thread(void *ptr) {
   return (void *)0;
 }
 
+/* [chronos-sn-v2 P3b] P5 vendor-extension TLV unpacker for the NR PNF (same as v3 pnf_nr_sim_unpack_vendor_extension_tlv):
+ * VENDOR_EXT_TLV_2_TAG carries a u32; other VE tags return -1 so the codec skips them. */
+static int proxy_nr_unpack_p5_ve_tlv(nfapi_tl_t *tl, uint8_t **ppReadPackedMessage, uint8_t *end, void **ve, nfapi_p4_p5_codec_config_t *config)
+{
+  (void)config;
+  if (tl->tag == 0xF002) {   /* VENDOR_EXT_TLV_2_TAG (v3 oai_integration/vendor_ext.h) */
+    uint32_t v;
+    if (!pull32(ppReadPackedMessage, &v, end))
+      return 0;
+    uint32_t *d = malloc(sizeof(*d));   /* as v3: the codec stores the VE pointer in the message */
+    if (d) *d = v;
+    *ve = d;
+    return 1;
+  }
+  return -1;
+}
+
 void configure_nr_nfapi_pnf(int id, const char *vnf_ip_addr, int vnf_p5_port, const char *pnf_ip_addr, int pnf_p7_port, int vnf_p7_port) {
   nfapi_pnf_config_t *config = nfapi_pnf_config_create();
   config->vnf_ip_addr = vnf_ip_addr;
@@ -2316,7 +2333,7 @@ void configure_nr_nfapi_pnf(int id, const char *vnf_ip_addr, int vnf_p5_port, co
   //config->vendor_ext = &vendor_ext;
   config->user_data = &pnf_nr[id];
   // To allow custom vendor extentions to be added to nfapi
-  //config->codec_config.unpack_vendor_extension_tlv = &pnf_sim_unpack_vendor_extension_tlv;
+  config->codec_config.unpack_vendor_extension_tlv = &proxy_nr_unpack_p5_ve_tlv;   /* [P3b] v3 VNF sends VE TLV 0xF002 in CONFIG.request; without a VE unpacker its value is parsed as a TL and the request fails (v3 PNF sets this, nfapi_pnf.c:2198) */
   //config->codec_config.pack_vendor_extension_tlv = &pnf_sim_pack_vendor_extention_tlv;
   //config->allocate_p4_p5_vendor_ext = &pnf_sim_allocate_p4_p5_vendor_ext;
   //config->deallocate_p4_p5_vendor_ext = &pnf_sim_deallocate_p4_p5_vendor_ext;
@@ -2427,7 +2444,7 @@ void oai_slot_ind(int id, uint16_t sfn, uint16_t slot)
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             NFAPI_TRACE(NFAPI_TRACE_INFO, "[PNF] %ld.%ld (sfn:%u slot:%u) SFN/SLOT(TX):%u\n", 
-                        ts.tv_sec, ts.tv_nsec, sfn, slot, NFAPI_SFNSLOT2DEC(sfn, slot));
+                        ts.tv_sec, ts.tv_nsec, sfn, slot, NFAPI_SFNSLOT2DEC(PROXY_MU, sfn, slot));
         }
 
         nfapi_nr_slot_indication_scf_t ind;
@@ -2553,7 +2570,7 @@ static bool get_sfnslot(message_buffer_t *msg, uint16_t *sfnslot)
         return false;
     }
 
-    in = msg->data + sizeof(nfapi_p7_message_header_t);
+    in = msg->data + NFAPI_NR_P7_HEADER_LENGTH;   /* [chronos-sn-v2 P3] v3 NR P7 header is 18 bytes on the wire (w50: 16); with 16 the proxy read sfn=0, slot=sfn&63 and dropped most UE UL as stale */
     uint16_t sfn, slot;
     if (!pull16(&in, &sfn, end) ||
         !pull16(&in, &slot, end))
@@ -2705,7 +2722,7 @@ static void oai_slot_aggregate_rach_ind(int id,slot_msgs_t *msgs)
         nfapi_nr_rach_indication_t ind;
         assert(msg->length <= sizeof(msg->data));
 
-        if (nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL) < 0)
+        if (!nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL))   /* [P3b] v3 returns bool */
         {
             NFAPI_TRACE(NFAPI_TRACE_ERROR,  "nr rach unpack failed");
             continue;
@@ -2835,7 +2852,7 @@ static void oai_slot_aggregate_crc_ind(int id, slot_msgs_t *msgs)
         nfapi_nr_crc_indication_t ind;
         message_buffer_t *msg = msgs->msgs[n];
         assert(msg->length <= sizeof(msg->data));
-        if (nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL) < 0)
+        if (!nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL))   /* [P3b] v3 returns bool */
         {
             NFAPI_TRACE(NFAPI_TRACE_ERROR, "nr_crc indication unpack failed, msg[%zu]", n);
             free(agg.crc_list);
@@ -3095,7 +3112,7 @@ static void oai_slot_aggregate_rx_data_ind(int id, slot_msgs_t *msgs)
         nfapi_nr_rx_data_indication_t ind;
         message_buffer_t *msg = msgs->msgs[n];
         assert(msg->length <= sizeof(msg->data));
-        if (nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL) < 0)
+        if (!nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL))   /* [P3b] v3 returns bool */
         {
             NFAPI_TRACE(NFAPI_TRACE_ERROR, "rx indication unpack failed, msg[%zu]", n);
             free(agg.pdu_list);
@@ -3392,7 +3409,7 @@ static void oai_slot_aggregate_uci_ind(int id, slot_msgs_t *msgs)
         nfapi_nr_uci_indication_t ind;
         message_buffer_t *msg = msgs->msgs[n];
         assert(msg->length <= sizeof(msg->data));
-        if (nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL) < 0)
+        if (!nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL))   /* [P3b] v3 returns bool */
         {
             NFAPI_TRACE(NFAPI_TRACE_ERROR, "uci indication unpack failed, msg[%zu]", n);
             free(agg.uci_list);
@@ -3723,7 +3740,7 @@ static void oai_slot_aggregate_srs_ind(int id, slot_msgs_t *msgs)
         nfapi_nr_srs_indication_t ind;
         message_buffer_t *msg = msgs->msgs[n];
         assert(msg->length <= sizeof(msg->data));
-        if (nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL) < 0)
+        if (!nfapi_nr_p7_message_unpack(msg->data, msg->length, &ind, sizeof(ind), NULL))   /* [P3b] v3 returns bool */
         {
             NFAPI_TRACE(NFAPI_TRACE_ERROR, "srs indication unpack failed, msg[%zu]", n);
             free(agg.pdu_list);
@@ -3862,6 +3879,8 @@ int get_sf_delta(uint16_t a, uint16_t b)
     return (sfn_a * 10 + sf_a) - (sfn_b * 10 + sf_b);
 }
 
+/* [chronos-sn-v2 P3, NTN peer] optional UL hold: UE UL indication for slot S goes to the gNB once the slot sent to the
+   gNB is >= S + PROXY_UL_HOLD_SLOTS. [n3iwf D008] not imported: undefined = Chronos release behaviour (no hold). */
 int get_slot_delta(uint16_t a, uint16_t b)
 {
     int sfn_a = a >> 6;
@@ -3869,7 +3888,7 @@ int get_slot_delta(uint16_t a, uint16_t b)
     int sfn_b = b >> 6;
     int slot_b = b & 0x3F;
 
-    return (sfn_a * 20 + slot_a) - (sfn_b * 20 + slot_b);
+    return (sfn_a * 20 + slot_a) - (sfn_b * 20 + slot_b);   /* [n3iwf D008] Chronos release (peer's wrap-aware variant not imported) */
 }
 
 uint16_t sfn_sf_add(uint16_t a, uint16_t add_val)
@@ -4143,6 +4162,22 @@ bool dequeue_ue_slot_msgs(int phy_id, slot_msgs_t *slot_msgs, uint16_t sfn_slot_
                 break;
             }
             int slot_delta = get_slot_delta(sfn_slot_tx, msg_sfn_slot);
+#ifdef PROXY_UL_HOLD_SLOTS
+            if (slot_delta < PROXY_UL_HOLD_SLOTS)   /* 2 raised n78 UL errors 2 -> 21 (101947Z); 1 restores baseline (102332Z) and n254 attaches (102639Z) */
+            {
+                /* [chronos-sn-v2 P3] the UE runs slot_ahead slots ahead and sends UL indications for a slot before it is due.
+                   A PNF delivers them after their slot: the gNB fills its PUCCH/PUSCH reception for slot S in slot S, and
+                   a UCI handled earlier matched nothing (Msg4 ACK lost on n254, run 20261207T100221Z). Hold until the slot
+                   sent to the gNB is past the message's slot. */
+                if (!requeue(&msgs_from_nr_ue[phy_id][i], msg))
+                {
+                    msg->magic = 0;
+                    free(msg);
+                }
+                are_queues_empty = false;
+                break;
+            }
+#endif
             if (slot_delta > 400)
             {
                 NFAPI_TRACE(NFAPI_TRACE_ERROR, "sfn_slot not correct %u.%u - %u.%u = %d message id: %d", sfn_slot_tx >> 6,

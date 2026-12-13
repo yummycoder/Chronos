@@ -58,8 +58,12 @@ extern "C" {
 #define MIN_UE_NEM_ID 2
 #define MAX_SUBFRAME_MSGS 8
 #define MAX_SLOT_MSGS 8
-#define MAX_GNB 950  
+#ifndef MAX_GNB
+#define MAX_GNB 950
+#endif
+#ifndef MAX_UES   /* [chronos-sn-v2 P3b] overridable: 950x2000 queues = 7.9 GB bss, too big for small-model v3 libs */
 #define MAX_UES 2000
+#endif
 //typedef int64_t openair0_timestamp;
 
 
