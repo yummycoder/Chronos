@@ -55,5 +55,5 @@ Those scripts are in the private bed repository (`rebuild/ntn`, `docs/handoff/NT
 ## Related revisions
 
 - OAI fork (private), `yummycoder/openairinterface5g`: `e1-tmpl-gnb` 10310ef549 (gNB), `e1-tmpl-ue` 2829c17650 (UE), `ntn-vphy-p3` 49594c7d61 (virtual PHY base).
-- L25GC+: `yummycoder/L25GC-plus` `exp1/ntn` 8491797465 (SMF 8763856f88, onvm-upf 6984c485d7).
+- L25GC+: `yummycoder/L25GC-plus` `exp1/ntn` 2e437e0615 (SMF 8763856f88, onvm-upf 6984c485d7).
 - Shared radio-resource bundle: `yummycoder/chronos-sn-coordination`, tag `e1-shared-v1.4` (2d84c8abfa).
