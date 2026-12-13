@@ -267,8 +267,13 @@ void read_in_components(char * component_file) {
     
     char component_ip_str[100];
     // Read data of file in specific format
-    while (fscanf(fptr, "%s", component_ip_str) == 1) {
-        int current_component = (uint8_t) ((inet_addr(component_ip_str) >> 16) & 0xFF) - 1  ;
+    while (fscanf(fptr, "%99s", component_ip_str) == 1) {
+        // [n3iwf D022] "ip=id" sets the component ID explicitly (hosts that share a /24 would collide on 3rd octet - 1)
+        char * eq = strchr(component_ip_str, '='); int explicit_id = -1;
+        if (eq) { *eq = 0; explicit_id = atoi(eq + 1); }
+        int current_component = explicit_id >= 0 ? explicit_id : (uint8_t) ((inet_addr(component_ip_str) >> 16) & 0xFF) - 1  ;
+        if (current_component < 0 || current_component >= MAX_COMPONENT || components[current_component]) {
+            printf("Error, component ID %d for %s invalid or already used\n", current_component, component_ip_str); exit(1); }
         printf("Component %d is at IP %s\n", current_component, component_ip_str);
         components[current_component] = STATE_ACTIVE; // make first component only active
         component_socks[current_component] = udp_socket_open(create_address(global_sc_ip, 0));
